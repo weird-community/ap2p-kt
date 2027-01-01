@@ -6,12 +6,17 @@ import uniffi.ap2p_ffi.*
 import java.io.Closeable
 import java.util.Base64
 
-class Ap2pException(message: String, cause: Throwable? = null) : RuntimeException(message, cause)
+open class Ap2pException(message: String, cause: Throwable? = null) : RuntimeException(message, cause)
+
+class PeerNotFoundException(val peerId: String, cause: Throwable? = null) :
+    Ap2pException("peer not found: $peerId", cause)
 
 internal inline fun <T> wrapFfi(block: () -> T): T {
     Ap2pNative.ensureLoaded()
     return try {
         block()
+    } catch (e: FfiException.PeerNotFound) {
+        throw PeerNotFoundException(e.peerId, e)
     } catch (e: FfiException) {
         throw Ap2pException(e.message ?: e.toString(), e)
     }
@@ -25,6 +30,90 @@ const val CAP_MAILBOX: UInt = 0x04u
 const val CAP_ALL: UInt = 0x07u
 
 data class Fingerprint(val hex: String, val emoji: String)
+
+data class PeerPublicKeys(
+    val ed25519: ByteArray,
+    val mldsa65: ByteArray,
+    val ed25519B64Url: String,
+    val mldsa65B64Url: String,
+    val rootEd25519: ByteArray? = null,
+    val rootMldsa65: ByteArray? = null,
+    val rootEd25519B64Url: String? = null,
+    val rootMldsa65B64Url: String? = null,
+) {
+    val effectiveEd25519: ByteArray get() = rootEd25519 ?: ed25519
+    val effectiveMldsa65: ByteArray get() = rootMldsa65 ?: mldsa65
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is PeerPublicKeys) return false
+        return ed25519.contentEquals(other.ed25519) &&
+            mldsa65.contentEquals(other.mldsa65) &&
+            ed25519B64Url == other.ed25519B64Url &&
+            mldsa65B64Url == other.mldsa65B64Url &&
+            ((rootEd25519 == null && other.rootEd25519 == null) || (rootEd25519 != null && other.rootEd25519 != null && rootEd25519.contentEquals(other.rootEd25519))) &&
+            ((rootMldsa65 == null && other.rootMldsa65 == null) || (rootMldsa65 != null && other.rootMldsa65 != null && rootMldsa65.contentEquals(other.rootMldsa65))) &&
+            rootEd25519B64Url == other.rootEd25519B64Url &&
+            rootMldsa65B64Url == other.rootMldsa65B64Url
+    }
+
+    override fun hashCode(): Int {
+        var r = ed25519.contentHashCode()
+        r = 31 * r + mldsa65.contentHashCode()
+        r = 31 * r + ed25519B64Url.hashCode()
+        r = 31 * r + mldsa65B64Url.hashCode()
+        r = 31 * r + (rootEd25519?.contentHashCode() ?: 0)
+        r = 31 * r + (rootMldsa65?.contentHashCode() ?: 0)
+        r = 31 * r + (rootEd25519B64Url?.hashCode() ?: 0)
+        r = 31 * r + (rootMldsa65B64Url?.hashCode() ?: 0)
+        return r
+    }
+
+    companion object {
+        internal fun fromJson(raw: String): PeerPublicKeys {
+            val dec = Base64.getUrlDecoder()
+            val obj = ap2pGson.fromJson(raw, JsonObject::class.java)
+            val edB64 = obj.get("ed_pub").asString
+            val mlB64 = obj.get("mldsa_pub").asString
+            val rEdB64 = obj.get("root_ed_pub")?.takeIf { !it.isJsonNull }?.asString
+            val rMlB64 = obj.get("root_mldsa_pub")?.takeIf { !it.isJsonNull }?.asString
+            return PeerPublicKeys(
+                ed25519 = dec.decode(edB64),
+                mldsa65 = dec.decode(mlB64),
+                ed25519B64Url = edB64,
+                mldsa65B64Url = mlB64,
+                rootEd25519 = rEdB64?.let { dec.decode(it) },
+                rootMldsa65 = rMlB64?.let { dec.decode(it) },
+                rootEd25519B64Url = rEdB64,
+                rootMldsa65B64Url = rMlB64,
+            )
+        }
+    }
+}
+
+data class PeerIdentityInfo(
+    val fingerprint: Fingerprint,
+    val publicKeys: PeerPublicKeys,
+    val delegation: PeerDelegationInfo? = null,
+)
+
+enum class PeerTransport(val wire: String) {
+    SIGNALING("signaling"),
+    RELAYED_RTC("relayed_rtc"),
+    DIRECT_RTC("direct_rtc");
+
+    companion object {
+        internal fun fromWire(s: String?): PeerTransport? = entries.firstOrNull { it.wire == s }
+    }
+}
+
+data class RoomConnectionStatus(
+    val state: String, // "connecting" | "joined" | "reconnecting" | "closed"
+    val activeEndpoints: Int = 0,
+    val totalEndpoints: Int = 0,
+    val attempt: Int = 0,
+    val reason: String? = null,
+)
 
 data class PeerDelegationInfo(
     val root: Fingerprint,
@@ -121,6 +210,12 @@ class HybridIdentity internal constructor(internal val raw: FfiHybridIdentity) :
 
         fun fromSeedBase64Url(seedB64url: String, cfg: NamespaceConfig): HybridIdentity =
             HybridIdentity(wrapFfi { FfiHybridIdentity.fromSeedB64url(seedB64url, cfg.raw) })
+
+        fun fromKeySeeds(edSeed: ByteArray, mldsaSeed: ByteArray): HybridIdentity =
+            HybridIdentity(wrapFfi { FfiHybridIdentity.fromKeySeeds(edSeed, mldsaSeed) })
+
+        fun fromKeySeedsBase64Url(edSeedB64url: String, mldsaSeedB64url: String): HybridIdentity =
+            HybridIdentity(wrapFfi { FfiHybridIdentity.fromKeySeedsB64url(edSeedB64url, mldsaSeedB64url) })
     }
 
     fun edPub(): ByteArray = wrapFfi { raw.edPub() }

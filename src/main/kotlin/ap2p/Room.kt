@@ -19,21 +19,28 @@ import java.io.Closeable
 import java.net.URI
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ThreadLocalRandom
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.pow
 
 private const val MAX_ROSTER_PEERS = 4096
 private const val MAX_WS_MESSAGE_BYTES = 1024 * 1024
 private const val MAX_DATA_EVENTS = 512
 private const val MAX_RTC_QUEUE = 512
 private const val MULTI_CONNECT_SETTLE_MS = 250L
+private val FATAL_RELAY_ERROR_CODES = setOf(
+    "room-full", "too-many-rooms", "origin-not-allowed",
+    "invalid-room", "invalid-peer", "app-suspended",
+)
 
-internal fun isOnionUrl(raw: String): Boolean = try {
-    val h = URI(raw).host?.trimEnd('.')?.lowercase() ?: ""
-    h.endsWith(".onion")
-} catch (_: Exception) {
-    raw.lowercase().contains(".onion")
+internal fun isOnionUrl(raw: String): Boolean {
+    val hostFromUri = runCatching { URI(raw).host }.getOrNull()
+    val host = (hostFromUri ?: Regex("^[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^@/?#]+@)?([^/?#:]+)").find(raw.trim())?.groupValues?.get(1) ?: "")
+        .trimEnd('.')
+        .lowercase()
+    return host.endsWith(".onion") || (host.isEmpty() && raw.lowercase().contains(".onion"))
 }
 
 data class RoomEndpoint(
@@ -81,10 +88,14 @@ sealed class RoomEvent {
     data class PeerVerified(
         val peerId: String,
         val identity: Fingerprint?,
+        val publicKeys: PeerPublicKeys? = null,
         val delegation: PeerDelegationInfo? = null,
     ) : RoomEvent() {
         override fun toString(): String = "PeerVerified(peerId=$peerId, identity=<redacted>)"
     }
+    data class PeerTransportChanged(val peerId: String, val transport: PeerTransport) : RoomEvent()
+    data class ConnectionStatusChanged(val status: RoomConnectionStatus) : RoomEvent()
+    data class RelayError(val code: String, val message: String? = null, val endpointIndex: Int = 0) : RoomEvent()
     data class IdentityRevoked(val root: Fingerprint, val tombstoneJson: String) : RoomEvent() {
         override fun toString(): String = "IdentityRevoked(root=<redacted>, tombstone=<redacted>)"
     }
@@ -159,6 +170,8 @@ data class RoomOptions(
     val pinnedRoots: List<String> = emptyList(),
     val rtcFactory: RtcFactory? = null,
     val allowsDirect: (String, Fingerprint?) -> Boolean = { _, _ -> false },
+    val autoReconnect: Boolean = true,
+    val maxReconnectDelayMs: Long = 30_000L,
 ) {
     fun resolveEndpoints(): List<RoomEndpoint> {
         val resolved = if (endpoints.isNotEmpty()) {
@@ -331,13 +344,25 @@ class Room private constructor(
     private val rtcQueue = Channel<JsonObject>(MAX_RTC_QUEUE, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     private val feedLock = Any()
     private val rosterLock = Any()
+    private val socketInstallLock = Any()
     private val endpointRosters = mutableMapOf<Int, MutableList<String>>()
     private val openSockets = ConcurrentHashMap<Int, WebSocket>()
+    private val socketOpenedAtNs = ConcurrentHashMap<Int, Long>()
+    private val connectingEps = ConcurrentHashMap.newKeySet<Int>()
+    private val reconnectJobs = ConcurrentHashMap<Int, Job>()
+    private val reconnectAttempts = ConcurrentHashMap<Int, Int>()
+    private val fatalEps = ConcurrentHashMap.newKeySet<Int>()
+    private val peerTransports = ConcurrentHashMap<String, PeerTransport>()
+    private val peerFps = ConcurrentHashMap<String, Fingerprint>()
+    private val peerKeys = ConcurrentHashMap<String, PeerPublicKeys>()
     private val okHttpClients = ConcurrentHashMap<Int, okhttp3.OkHttpClient>()
     private val pendingInitial = AtomicInteger(totalEndpoints)
     private val peers = ConcurrentHashMap<String, RtcPeerAdapter>()
     private val closed = AtomicBoolean(false)
     private val wsClosedEmitted = AtomicBoolean(false)
+    @Volatile
+    private var resolvedEndpoints: List<RoomEndpoint> = emptyList()
+    private val maxReconnectDelayMs: Long = maxOf(250L, options.maxReconnectDelayMs)
     @Volatile
     private var lastRevGen: ULong = 0uL
     @Volatile
@@ -428,7 +453,9 @@ class Room private constructor(
                 }
             }
             val room = Room(engine, options, resolved.size)
+            room.resolvedEndpoints = resolved
             room.lastRevGen = initRevGen
+            room.emitEvent(RoomEvent.ConnectionStatusChanged(RoomConnectionStatus(state = "connecting", totalEndpoints = resolved.size)))
             val allWs = ConcurrentHashMap<Int, WebSocket>()
             val ready = CompletableDeferred<Unit>()
             val lock = Any()
@@ -465,19 +492,48 @@ class Room private constructor(
                     val listener = object : WebSocketListener() {
                         override fun onOpen(webSocket: WebSocket, response: Response) {
                             opened.set(true)
+                            room.connectingEps.remove(idx)
                             room.pendingInitial.updateAndGet { maxOf(0, it - 1) }
-                            if (room.closed.get()) {
-                                webSocket.close(1000, "closed")
-                                return
-                            }
                             val join = JsonObject().apply {
                                 addProperty("t", "join")
                                 addProperty("room", roomId)
                                 addProperty("peer", pid)
                             }
-                            if (!webSocket.send(ap2pGson.toJson(join))) {
+                            var duplicate = false
+                            var joinFailed = false
+                            synchronized(room.socketInstallLock) {
+                                if (room.closed.get() || room.fatalEps.contains(idx) || room.openSockets.containsKey(idx)) {
+                                    duplicate = true
+                                } else if (!webSocket.send(ap2pGson.toJson(join))) {
+                                    joinFailed = true
+                                } else {
+                                    room.openSockets[idx] = webSocket
+                                    room.socketOpenedAtNs[idx] = System.nanoTime()
+                                }
+                            }
+                            if (duplicate) {
+                                webSocket.close(1000, "duplicate")
+                                synchronized(lock) {
+                                    settled++
+                                    if (!ready.isCompleted && settled == resolved.size) {
+                                        if (room.openSockets.isNotEmpty()) {
+                                            settleJob?.cancel()
+                                            settleJob = null
+                                            ready.complete(Unit)
+                                        } else {
+                                            settleJob?.cancel()
+                                            settleJob = null
+                                            ready.completeExceptionally(lastErr ?: Ap2pException("all room endpoints failed"))
+                                        }
+                                    }
+                                }
+                                return
+                            }
+                            if (joinFailed) {
                                 webSocket.cancel()
                                 val err = Ap2pException("WebSocket join send failed")
+                                var shouldRetry = false
+                                var shouldClose = false
                                 synchronized(lock) {
                                     settled++
                                     lastErr = err
@@ -493,13 +549,18 @@ class Room private constructor(
                                                 ready.completeExceptionally(lastErr ?: err)
                                             }
                                         }
-                                    } else if (room.openSockets.isEmpty() && room.pendingInitial.get() == 0) {
-                                        room.emitWsClosedOnce()
+                                    } else if (!room.closed.get()) {
+                                        shouldRetry = room.options.autoReconnect && !room.fatalEps.contains(idx)
+                                        shouldClose = !shouldRetry && room.openSockets.isEmpty() && room.pendingInitial.get() == 0 && room.reconnectJobs.isEmpty() && room.connectingEps.isEmpty()
                                     }
+                                }
+                                if (shouldRetry) {
+                                    room.scheduleReconnect(idx)
+                                } else if (shouldClose) {
+                                    room.emitWsClosedOnce()
                                 }
                                 return
                             }
-                            room.openSockets[idx] = webSocket
                             synchronized(lock) {
                                 settled++
                                 if (!ready.isCompleted) {
@@ -520,20 +581,23 @@ class Room private constructor(
                         override fun onMessage(webSocket: WebSocket, text: String) {
                             if (text.toByteArray(Charsets.UTF_8).size > MAX_WS_MESSAGE_BYTES) {
                                 webSocket.close(1009, "message too big")
-                                room.handleEndpointClosed(idx)
+                                room.handleEndpointClosed(idx, webSocket)
                                 return
                             }
-                            room.handleWsText(idx, text)
+                            room.handleWsText(idx, text, webSocket)
                         }
 
                         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                            room.handleEndpointClosed(idx)
+                            room.handleEndpointClosed(idx, webSocket)
                         }
 
                         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                             if (!opened.get()) {
+                                room.connectingEps.remove(idx)
                                 room.pendingInitial.updateAndGet { maxOf(0, it - 1) }
                                 val err = Ap2pException("WebSocket connect failed: ${t.message}", t)
+                                var shouldRetry = false
+                                var shouldClose = false
                                 synchronized(lock) {
                                     settled++
                                     lastErr = err
@@ -549,18 +613,33 @@ class Room private constructor(
                                                 ready.completeExceptionally(lastErr ?: err)
                                             }
                                         }
-                                    } else if (room.openSockets.isEmpty() && room.pendingInitial.get() == 0 && !room.closed.get()) {
-                                        room.emitWsClosedOnce()
+                                    } else if (!room.closed.get()) {
+                                        shouldRetry = room.options.autoReconnect && !room.fatalEps.contains(idx)
+                                        shouldClose = !shouldRetry && room.openSockets.isEmpty() && room.pendingInitial.get() == 0 && room.reconnectJobs.isEmpty() && room.connectingEps.isEmpty()
                                     }
                                 }
+                                if (shouldRetry) {
+                                    room.scheduleReconnect(idx)
+                                } else if (shouldClose) {
+                                    room.emitWsClosedOnce()
+                                }
                             } else {
-                                room.handleEndpointClosed(idx)
+                                room.handleEndpointClosed(idx, webSocket)
                             }
                         }
                     }
+                    room.connectingEps.add(idx)
                     allWs[idx] = client.newWebSocket(reqBuilder.build(), listener)
                 }
                 ready.await()
+                room.emitJoinedStatus()
+                if (options.autoReconnect) {
+                    for (idx in resolved.indices) {
+                        if (!room.openSockets.containsKey(idx) && !room.connectingEps.contains(idx) && !room.fatalEps.contains(idx)) {
+                            room.scheduleReconnect(idx)
+                        }
+                    }
+                }
                 room.startLoops()
                 return room
             } catch (t: Throwable) {
@@ -571,9 +650,181 @@ class Room private constructor(
         }
     }
 
-    private fun emitWsClosedOnce() {
+    private fun emitWsClosedOnce(reason: String = "ws_closed") {
         if (!closed.get() && wsClosedEmitted.compareAndSet(false, true)) {
+            emitEvent(RoomEvent.ConnectionStatusChanged(RoomConnectionStatus(state = "closed", reason = reason)))
             emitEvent(RoomEvent.WsClosed)
+        }
+    }
+
+    private fun emitJoinedStatus() {
+        if (closed.get()) return
+        wsClosedEmitted.set(false)
+        emitEvent(
+            RoomEvent.ConnectionStatusChanged(
+                RoomConnectionStatus(
+                    state = "joined",
+                    activeEndpoints = openSockets.size,
+                    totalEndpoints = resolvedEndpoints.size,
+                )
+            )
+        )
+    }
+
+    private fun refreshPeerTransport(remote: String) {
+        if (closed.get()) return
+        val t = PeerTransport.fromWire(runCatching { engine.peerTransport(remote) }.getOrNull())
+        if (t == null) {
+            peerTransports.remove(remote)
+            return
+        }
+        val prev = peerTransports.put(remote, t)
+        if (prev != t) {
+            emitEvent(RoomEvent.PeerTransportChanged(remote, t))
+        }
+    }
+
+    private fun scheduleReconnect(idx: Int) {
+        if (
+            closed.get() ||
+            !options.autoReconnect ||
+            fatalEps.contains(idx) ||
+            openSockets.containsKey(idx) ||
+            connectingEps.contains(idx) ||
+            reconnectJobs.containsKey(idx) ||
+            idx < 0 ||
+            idx >= resolvedEndpoints.size
+        ) return
+        val attempt = reconnectAttempts.compute(idx) { _, v -> (v ?: 0) + 1 } ?: 1
+        if (openSockets.isEmpty()) {
+            emitEvent(
+                RoomEvent.ConnectionStatusChanged(
+                    RoomConnectionStatus(state = "reconnecting", attempt = attempt, totalEndpoints = resolvedEndpoints.size)
+                )
+            )
+        }
+        val baseMs = minOf(maxReconnectDelayMs.toDouble(), 500.0 * 2.0.pow((attempt - 1).toDouble()))
+        val jitter = 0.75 + 0.5 * ThreadLocalRandom.current().nextDouble()
+        val delayMs = maxOf(100L, (baseMs * jitter).toLong())
+        lateinit var job: Job
+        job = scope.launch {
+            delay(delayMs)
+            reconnectJobs.remove(idx, job)
+            attemptReconnect(idx)
+        }
+        reconnectJobs[idx] = job
+    }
+
+    private fun attemptReconnect(idx: Int) {
+        if (
+            closed.get() ||
+            fatalEps.contains(idx) ||
+            openSockets.containsKey(idx) ||
+            idx < 0 ||
+            idx >= resolvedEndpoints.size
+        ) return
+        if (!connectingEps.add(idx)) return
+        val ep = resolvedEndpoints[idx]
+        val client = okHttpClients.computeIfAbsent(idx) { buildOkHttpClient(ep.proxy, ep.hostHeader) }
+        val reqBuilder = Request.Builder().url(ep.wsUrl)
+        if (!ep.originHeader.isNullOrBlank()) {
+            reqBuilder.header("Origin", ep.originHeader)
+        }
+        val opened = AtomicBoolean(false)
+        val listener = object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                opened.set(true)
+                val join = JsonObject().apply {
+                    addProperty("t", "join")
+                    addProperty("room", roomId)
+                    addProperty("peer", peerId)
+                }
+                var duplicate = false
+                var joinFailed = false
+                synchronized(socketInstallLock) {
+                    if (closed.get() || fatalEps.contains(idx) || openSockets.containsKey(idx)) {
+                        duplicate = true
+                    } else if (!webSocket.send(ap2pGson.toJson(join))) {
+                        joinFailed = true
+                    } else {
+                        openSockets[idx] = webSocket
+                        socketOpenedAtNs[idx] = System.nanoTime()
+                    }
+                }
+                connectingEps.remove(idx)
+                if (duplicate) {
+                    webSocket.close(1000, "duplicate")
+                    return
+                }
+                if (joinFailed) {
+                    webSocket.cancel()
+                    scheduleReconnect(idx)
+                    return
+                }
+                emitJoinedStatus()
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                if (text.toByteArray(Charsets.UTF_8).size > MAX_WS_MESSAGE_BYTES) {
+                    webSocket.close(1009, "message too big")
+                    handleEndpointClosed(idx, webSocket)
+                    return
+                }
+                handleWsText(idx, text, webSocket)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (!opened.get()) {
+                    connectingEps.remove(idx)
+                    scheduleReconnect(idx)
+                } else {
+                    handleEndpointClosed(idx, webSocket)
+                }
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (!opened.get()) {
+                    connectingEps.remove(idx)
+                    scheduleReconnect(idx)
+                } else {
+                    handleEndpointClosed(idx, webSocket)
+                }
+            }
+        }
+        client.newWebSocket(reqBuilder.build(), listener)
+    }
+
+    fun wake() {
+        if (closed.get()) return
+        val wasFatal = fatalEps.toList()
+        fatalEps.clear()
+        var hadFatalRoster = false
+        for (idx in wasFatal) {
+            socketOpenedAtNs.remove(idx)
+            openSockets.remove(idx)?.let { runCatching { it.cancel() } }
+            synchronized(rosterLock) {
+                if (endpointRosters.remove(idx) != null) hadFatalRoster = true
+            }
+        }
+        if (hadFatalRoster) syncRoster()
+        val nowNs = System.nanoTime()
+        val dead = mutableListOf<Pair<Int, WebSocket>>()
+        for ((idx, ws) in openSockets.entries) {
+            val opened = socketOpenedAtNs[idx]
+            if (opened != null && nowNs - opened >= 10_000_000_000L) {
+                reconnectAttempts[idx] = 0
+            }
+            if (!ws.send("""{"t":"ping"}""")) {
+                dead.add(idx to ws)
+            }
+        }
+        dead.forEach { (idx, ws) -> handleEndpointClosed(idx, ws) }
+        for (idx in resolvedEndpoints.indices) {
+            if (!openSockets.containsKey(idx)) {
+                reconnectJobs.remove(idx)?.cancel()
+                reconnectAttempts[idx] = 0
+                attemptReconnect(idx)
+            }
         }
     }
 
@@ -597,17 +848,25 @@ class Room private constructor(
         return out
     }
 
-    private fun handleEndpointClosed(idx: Int) {
+    private fun handleEndpointClosed(idx: Int, wsRef: WebSocket? = null) {
         if (closed.get()) return
-        openSockets.remove(idx)?.let { runCatching { it.cancel() } }
+        if (wsRef != null) {
+            if (!openSockets.remove(idx, wsRef)) return
+            runCatching { wsRef.cancel() }
+        } else {
+            openSockets.remove(idx)?.let { runCatching { it.cancel() } }
+        }
+        socketOpenedAtNs.remove(idx)
         val hadRoster = synchronized(rosterLock) {
             endpointRosters.remove(idx) != null
         }
         if (hadRoster) {
             syncRoster()
         }
-        if (openSockets.isEmpty() && pendingInitial.get() == 0) {
-            emitWsClosedOnce()
+        if (options.autoReconnect && !fatalEps.contains(idx)) {
+            scheduleReconnect(idx)
+        } else if (openSockets.isEmpty() && pendingInitial.get() == 0 && reconnectJobs.isEmpty() && connectingEps.isEmpty()) {
+            emitWsClosedOnce(if (fatalEps.isEmpty()) "ws_closed" else "relay_rejected")
         }
     }
 
@@ -648,23 +907,40 @@ class Room private constructor(
                 val nowNs = System.nanoTime()
                 if (nowNs - lastPingNs >= 20_000_000_000L) {
                     lastPingNs = nowNs
-                    val dead = mutableListOf<Int>()
+                    val dead = mutableListOf<Pair<Int, WebSocket>>()
                     for ((idx, ws) in openSockets.entries) {
+                        val opened = socketOpenedAtNs[idx]
+                        if (opened != null && nowNs - opened >= 10_000_000_000L) {
+                            reconnectAttempts[idx] = 0
+                        }
                         if (!ws.send("""{"t":"ping"}""")) {
-                            dead.add(idx)
+                            dead.add(idx to ws)
                         }
                     }
-                    dead.forEach { handleEndpointClosed(it) }
+                    dead.forEach { (idx, ws) -> handleEndpointClosed(idx, ws) }
                 }
             }
         }
     }
 
-    private fun handleWsText(idx: Int, raw: String) {
+    private fun handleWsText(idx: Int, raw: String, wsRef: WebSocket? = null) {
         if (closed.get()) return
+        if (wsRef != null && openSockets[idx] !== wsRef) return
         val msg = try { ap2pGson.fromJson(raw, JsonObject::class.java) } catch (_: Exception) { return }
         when (msg.get("t")?.asString) {
+            "error" -> {
+                val code = msg.get("code")?.takeIf { !it.isJsonNull }?.asString ?: "unknown"
+                val emsg = msg.get("message")?.takeIf { !it.isJsonNull }?.asString
+                if (code in FATAL_RELAY_ERROR_CODES) {
+                    fatalEps.add(idx)
+                    reconnectJobs.remove(idx)?.cancel()
+                } else {
+                    reconnectAttempts.compute(idx) { _, v -> maxOf(1, (v ?: 0) + 1) }
+                }
+                emitEvent(RoomEvent.RelayError(code, emsg, idx))
+            }
             "peers" -> {
+                reconnectAttempts[idx] = 0
                 val arr = msg.getAsJsonArray("peers") ?: JsonArray()
                 synchronized(rosterLock) {
                     val list = mutableListOf<String>()
@@ -759,6 +1035,10 @@ class Room private constructor(
             return
         }
         dispatchCmdsLocked(ap2pGson.fromJson(cmdsStr, JsonArray::class.java), deferred)
+        val it = input.get("type")?.takeIf { !it.isJsonNull }?.asString
+        if (it == "dc_open" || it == "dc_closed") {
+            input.get("peer_id")?.takeIf { !it.isJsonNull }?.asString?.let { refreshPeerTransport(it) }
+        }
     }
 
     private fun dispatchCmdsLocked(cmds: JsonArray, deferred: MutableList<() -> Unit>) {
@@ -779,13 +1059,13 @@ class Room private constructor(
                         add("payload", pv)
                     })
                     val sockets = openSockets.entries.map { it.key to it.value }
-                    val dead = mutableListOf<Int>()
+                    val dead = mutableListOf<Pair<Int, WebSocket>>()
                     for ((idx, ws) in sockets) {
                         if (!ws.send(frameStr)) {
-                            dead.add(idx)
+                            dead.add(idx to ws)
                         }
                     }
-                    dead.forEach { i -> deferred.add { handleEndpointClosed(i) } }
+                    dead.forEach { (i, ws) -> deferred.add { handleEndpointClosed(i, ws) } }
                 }
                 "send_dc_text" -> {
                     val a = peers[c.get("to").asString]
@@ -917,7 +1197,11 @@ class Room private constructor(
                             engine.exportRevocationsInto(rev.raw)
                         }
                     }
-                    emitEvent(RoomEvent.PeerVerified(remote, fp, delInfo))
+                    if (fp != null) peerFps[remote] = fp
+                    val pks = runCatching { engine.peerPublicKeysJson(remote) }.getOrNull()?.let { PeerPublicKeys.fromJson(it) }
+                    if (pks != null) peerKeys[remote] = pks
+                    emitEvent(RoomEvent.PeerVerified(remote, fp, pks, delInfo))
+                    refreshPeerTransport(remote)
                     if (runCatching { options.allowsDirect(remote, fp) }.getOrDefault(false)) {
                         promote.add(remote)
                     }
@@ -944,7 +1228,13 @@ class Room private constructor(
                 "emit_self_delegation_invalid" -> {
                     emitEvent(RoomEvent.SelfDelegationInvalid(c.get("reason")?.asString ?: "invalid"))
                 }
-                "emit_peer_left" -> emitEvent(RoomEvent.PeerLeft(c.get("peer_id").asString))
+                "emit_peer_left" -> {
+                    val left = c.get("peer_id").asString
+                    peerTransports.remove(left)
+                    peerFps.remove(left)
+                    peerKeys.remove(left)
+                    emitEvent(RoomEvent.PeerLeft(left))
+                }
                 "emit_message" -> emitEvent(RoomEvent.Message(c.get("from").asString, c.get("payload")))
                 "emit_binary" -> emitEvent(
                     RoomEvent.Binary(c.get("from").asString, Base64.getDecoder().decode(c.get("data_b64").asString))
@@ -952,9 +1242,11 @@ class Room private constructor(
                 "emit_assembly_dropped" -> emitEvent(
                     RoomEvent.AssemblyDropped(c.get("from").asString, c.get("id").asString, c.get("reason").asString)
                 )
-                "emit_direct_policy_changed" -> emitEvent(
-                    RoomEvent.DirectPolicyChanged(c.get("peer_id").asString, c.get("allow_direct").asBoolean)
-                )
+                "emit_direct_policy_changed" -> {
+                    val pid = c.get("peer_id").asString
+                    emitEvent(RoomEvent.DirectPolicyChanged(pid, c.get("allow_direct").asBoolean))
+                    refreshPeerTransport(pid)
+                }
                 "emit_media_epoch_changed" -> emitEvent(
                     RoomEvent.MediaEpochChanged(
                         c.get("peer_id").asString,
@@ -1009,6 +1301,75 @@ class Room private constructor(
             addProperty("type", "send_binary")
             addProperty("data_b64", Base64.getEncoder().encodeToString(data))
         })
+    }
+
+    private fun flushPendingCommandsLocked(deferred: MutableList<() -> Unit>) {
+        if (closed.get()) return
+        runCatching {
+            val raw = wrapFfi { engine.drainPendingCommandsJson() }
+            val arr = ap2pGson.fromJson(raw, JsonArray::class.java)
+            if (arr.size() > 0) dispatchCmdsLocked(arr, deferred)
+        }
+    }
+
+    fun sendJsonTo(to: String, payload: Any) {
+        val deferred = mutableListOf<() -> Unit>()
+        try {
+            synchronized(feedLock) {
+                if (closed.get()) throw Ap2pException("room closed")
+                val raw = try {
+                    wrapFfi { engine.sendJsonToJson(System.currentTimeMillis().toULong(), to, ap2pGson.toJson(payload)) }
+                } catch (t: Throwable) {
+                    flushPendingCommandsLocked(deferred)
+                    throw t
+                }
+                dispatchCmdsLocked(ap2pGson.fromJson(raw, JsonArray::class.java), deferred)
+            }
+        } finally {
+            deferred.forEach { fn -> runCatching { fn() } }
+        }
+    }
+
+    fun sendBinaryTo(to: String, data: ByteArray) {
+        val deferred = mutableListOf<() -> Unit>()
+        try {
+            synchronized(feedLock) {
+                if (closed.get()) throw Ap2pException("room closed")
+                val raw = try {
+                    wrapFfi { engine.sendBinaryToJson(System.currentTimeMillis().toULong(), to, data) }
+                } catch (t: Throwable) {
+                    flushPendingCommandsLocked(deferred)
+                    throw t
+                }
+                dispatchCmdsLocked(ap2pGson.fromJson(raw, JsonArray::class.java), deferred)
+            }
+        } finally {
+            deferred.forEach { fn -> runCatching { fn() } }
+        }
+    }
+
+    fun sendBlob(to: String, plaintext: ByteArray, chunkSize: UInt = DEFAULT_BLOB_CHUNK_SIZE): BlobSender {
+        val sender = BlobSender(to, plaintext, chunkSize)
+        sendBinaryTo(to, sender.offerFrame())
+        return sender
+    }
+
+    fun peerPublicKeys(peerId: String): PeerPublicKeys? {
+        if (closed.get()) return null
+        peerKeys[peerId]?.let { return it }
+        return runCatching { engine.peerPublicKeysJson(peerId) }.getOrNull()?.let { PeerPublicKeys.fromJson(it) }
+    }
+
+    fun peerIdentity(peerId: String): PeerIdentityInfo? {
+        if (closed.get()) return null
+        val fp = peerFps[peerId] ?: return null
+        val pks = peerPublicKeys(peerId) ?: return null
+        return PeerIdentityInfo(fp, pks, peerDelegation(peerId))
+    }
+
+    fun peerTransport(peerId: String): PeerTransport? {
+        if (closed.get()) return null
+        return PeerTransport.fromWire(runCatching { engine.peerTransport(peerId) }.getOrNull())
     }
 
     fun setPeerDirectTrust(peerId: String, trusted: Boolean) {
@@ -1117,6 +1478,9 @@ class Room private constructor(
         if (!closed.compareAndSet(false, true)) return
         try {
             rtcQueue.close()
+            reconnectJobs.values.forEach { it.cancel() }
+            reconnectJobs.clear()
+            fatalEps.clear()
             scope.cancel()
             peers.values.forEach { runCatching { it.close() } }
             peers.clear()
