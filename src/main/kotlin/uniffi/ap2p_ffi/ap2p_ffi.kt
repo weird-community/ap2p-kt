@@ -1268,6 +1268,30 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -1321,6 +1345,10 @@ internal interface UniffiLib : Library {
     ): Pointer
     fun uniffi_ap2p_ffi_fn_free_ffihybrididentity(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_ap2p_ffi_fn_constructor_ffihybrididentity_from_key_seeds(`edSeed`: RustBuffer.ByValue,`mldsaSeed`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Pointer
+    fun uniffi_ap2p_ffi_fn_constructor_ffihybrididentity_from_key_seeds_b64url(`edSeedB64url`: RustBuffer.ByValue,`mldsaSeedB64url`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Pointer
     fun uniffi_ap2p_ffi_fn_constructor_ffihybrididentity_from_seed(`seed`: RustBuffer.ByValue,`cfg`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Pointer
     fun uniffi_ap2p_ffi_fn_constructor_ffihybrididentity_from_seed_b64url(`seedB64url`: RustBuffer.ByValue,`cfg`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -1405,9 +1433,17 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_ap2p_ffi_fn_method_ffimailboxengine_dispose(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_ap2p_ffi_fn_method_ffimailboxengine_export_cursors_json(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_ap2p_ffi_fn_method_ffimailboxengine_import_cursors_json(`ptr`: Pointer,`cursorsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     fun uniffi_ap2p_ffi_fn_method_ffimailboxengine_ingest_polled_for_json(`ptr`: Pointer,`endpointId`: RustBuffer.ByValue,`bucket`: RustBuffer.ByValue,`oldestSeq`: RustBuffer.ByValue,`itemsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_ap2p_ffi_fn_method_ffimailboxengine_ingest_polled_items_for_json(`ptr`: Pointer,`endpointId`: RustBuffer.ByValue,`bucket`: RustBuffer.ByValue,`oldestSeq`: RustBuffer.ByValue,`itemsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_ap2p_ffi_fn_method_ffimailboxengine_ingest_polled_json(`ptr`: Pointer,`bucket`: RustBuffer.ByValue,`oldestSeq`: RustBuffer.ByValue,`itemsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_ap2p_ffi_fn_method_ffimailboxengine_open_blob_in_bucket_json(`ptr`: Pointer,`bucket`: RustBuffer.ByValue,`blob`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_ap2p_ffi_fn_method_ffimailboxengine_poll_targets_for_json(`ptr`: Pointer,`endpointId`: RustBuffer.ByValue,`nowUnixS`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1415,6 +1451,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_ap2p_ffi_fn_method_ffimailboxengine_redacted_string(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_ap2p_ffi_fn_method_ffimailboxengine_set_cursor_for(`ptr`: Pointer,`endpointId`: RustBuffer.ByValue,`bucket`: RustBuffer.ByValue,`seqDecimal`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     fun uniffi_ap2p_ffi_fn_clone_ffimediaepochkey(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Pointer
     fun uniffi_ap2p_ffi_fn_free_ffimediaepochkey(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -1547,6 +1585,8 @@ internal interface UniffiLib : Library {
     ): Pointer
     fun uniffi_ap2p_ffi_fn_method_ffiroomengine_dispose(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_ap2p_ffi_fn_method_ffiroomengine_drain_pending_commands_json(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_ap2p_ffi_fn_method_ffiroomengine_enable_media(`ptr`: Pointer,`nowMs`: Long,`enabled`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_ap2p_ffi_fn_method_ffiroomengine_export_revocations_into(`ptr`: Pointer,`store`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -1571,7 +1611,11 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_ap2p_ffi_fn_method_ffiroomengine_peer_media_rtc_policy(`ptr`: Pointer,`peerId`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_ap2p_ffi_fn_method_ffiroomengine_peer_public_keys_json(`ptr`: Pointer,`peerId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_ap2p_ffi_fn_method_ffiroomengine_peer_safety_number(`ptr`: Pointer,`peerId`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_ap2p_ffi_fn_method_ffiroomengine_peer_transport(`ptr`: Pointer,`peerId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_ap2p_ffi_fn_method_ffiroomengine_pin_root(`ptr`: Pointer,`rootFpHex`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -1590,6 +1634,10 @@ internal interface UniffiLib : Library {
     fun uniffi_ap2p_ffi_fn_method_ffiroomengine_self_delegation_usable(`ptr`: Pointer,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
     fun uniffi_ap2p_ffi_fn_method_ffiroomengine_self_peer_id(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_ap2p_ffi_fn_method_ffiroomengine_send_binary_to_json(`ptr`: Pointer,`nowMs`: Long,`to`: RustBuffer.ByValue,`data`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_ap2p_ffi_fn_method_ffiroomengine_send_json_to_json(`ptr`: Pointer,`nowMs`: Long,`to`: RustBuffer.ByValue,`payloadJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_ap2p_ffi_fn_method_ffiroomengine_send_media_signal_json(`ptr`: Pointer,`nowMs`: Long,`to`: RustBuffer.ByValue,`payloadJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -2197,15 +2245,25 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_ap2p_ffi_checksum_method_ffimailboxengine_dispose(
     ): Short
+    fun uniffi_ap2p_ffi_checksum_method_ffimailboxengine_export_cursors_json(
+    ): Short
+    fun uniffi_ap2p_ffi_checksum_method_ffimailboxengine_import_cursors_json(
+    ): Short
     fun uniffi_ap2p_ffi_checksum_method_ffimailboxengine_ingest_polled_for_json(
     ): Short
+    fun uniffi_ap2p_ffi_checksum_method_ffimailboxengine_ingest_polled_items_for_json(
+    ): Short
     fun uniffi_ap2p_ffi_checksum_method_ffimailboxengine_ingest_polled_json(
+    ): Short
+    fun uniffi_ap2p_ffi_checksum_method_ffimailboxengine_open_blob_in_bucket_json(
     ): Short
     fun uniffi_ap2p_ffi_checksum_method_ffimailboxengine_poll_targets_for_json(
     ): Short
     fun uniffi_ap2p_ffi_checksum_method_ffimailboxengine_poll_targets_json(
     ): Short
     fun uniffi_ap2p_ffi_checksum_method_ffimailboxengine_redacted_string(
+    ): Short
+    fun uniffi_ap2p_ffi_checksum_method_ffimailboxengine_set_cursor_for(
     ): Short
     fun uniffi_ap2p_ffi_checksum_method_ffimediaepochkey_derive_step_key(
     ): Short
@@ -2295,6 +2353,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_ap2p_ffi_checksum_method_ffiroomengine_dispose(
     ): Short
+    fun uniffi_ap2p_ffi_checksum_method_ffiroomengine_drain_pending_commands_json(
+    ): Short
     fun uniffi_ap2p_ffi_checksum_method_ffiroomengine_enable_media(
     ): Short
     fun uniffi_ap2p_ffi_checksum_method_ffiroomengine_export_revocations_into(
@@ -2319,7 +2379,11 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_ap2p_ffi_checksum_method_ffiroomengine_peer_media_rtc_policy(
     ): Short
+    fun uniffi_ap2p_ffi_checksum_method_ffiroomengine_peer_public_keys_json(
+    ): Short
     fun uniffi_ap2p_ffi_checksum_method_ffiroomengine_peer_safety_number(
+    ): Short
+    fun uniffi_ap2p_ffi_checksum_method_ffiroomengine_peer_transport(
     ): Short
     fun uniffi_ap2p_ffi_checksum_method_ffiroomengine_pin_root(
     ): Short
@@ -2338,6 +2402,10 @@ internal interface UniffiLib : Library {
     fun uniffi_ap2p_ffi_checksum_method_ffiroomengine_self_delegation_usable(
     ): Short
     fun uniffi_ap2p_ffi_checksum_method_ffiroomengine_self_peer_id(
+    ): Short
+    fun uniffi_ap2p_ffi_checksum_method_ffiroomengine_send_binary_to_json(
+    ): Short
+    fun uniffi_ap2p_ffi_checksum_method_ffiroomengine_send_json_to_json(
     ): Short
     fun uniffi_ap2p_ffi_checksum_method_ffiroomengine_send_media_signal_json(
     ): Short
@@ -2460,6 +2528,10 @@ internal interface UniffiLib : Library {
     fun uniffi_ap2p_ffi_checksum_constructor_ffiephemeralroomkem_from_seed(
     ): Short
     fun uniffi_ap2p_ffi_checksum_constructor_ffiephemeralroomkem_generate(
+    ): Short
+    fun uniffi_ap2p_ffi_checksum_constructor_ffihybrididentity_from_key_seeds(
+    ): Short
+    fun uniffi_ap2p_ffi_checksum_constructor_ffihybrididentity_from_key_seeds_b64url(
     ): Short
     fun uniffi_ap2p_ffi_checksum_constructor_ffihybrididentity_from_seed(
     ): Short
@@ -2834,10 +2906,22 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_dispose() != 60347.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_export_cursors_json() != 47675.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_import_cursors_json() != 63332.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_ingest_polled_for_json() != 59212.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_ingest_polled_items_for_json() != 6427.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_ingest_polled_json() != 15122.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_open_blob_in_bucket_json() != 51121.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_poll_targets_for_json() != 26341.toShort()) {
@@ -2847,6 +2931,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_redacted_string() != 38830.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_ap2p_ffi_checksum_method_ffimailboxengine_set_cursor_for() != 20746.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_ap2p_ffi_checksum_method_ffimediaepochkey_derive_step_key() != 15033.toShort()) {
@@ -2981,6 +3068,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_dispose() != 26911.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_drain_pending_commands_json() != 47755.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_enable_media() != 22297.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -3017,7 +3107,13 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_peer_media_rtc_policy() != 4432.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_peer_public_keys_json() != 40203.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_peer_safety_number() != 33836.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_peer_transport() != 37321.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_pin_root() != 63480.toShort()) {
@@ -3045,6 +3141,12 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_self_peer_id() != 40286.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_send_binary_to_json() != 31727.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_send_json_to_json() != 13897.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_ap2p_ffi_checksum_method_ffiroomengine_send_media_signal_json() != 5523.toShort()) {
@@ -3228,6 +3330,12 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_ap2p_ffi_checksum_constructor_ffiephemeralroomkem_generate() != 64879.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_ap2p_ffi_checksum_constructor_ffihybrididentity_from_key_seeds() != 31101.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_ap2p_ffi_checksum_constructor_ffihybrididentity_from_key_seeds_b64url() != 55499.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_ap2p_ffi_checksum_constructor_ffihybrididentity_from_seed() != 16988.toShort()) {
@@ -4579,6 +4687,28 @@ open class FfiHybridIdentity: Disposable, AutoCloseable, FfiHybridIdentityInterf
     
     companion object {
         
+    @Throws(FfiException::class) fun `fromKeySeeds`(`edSeed`: kotlin.ByteArray, `mldsaSeed`: kotlin.ByteArray): FfiHybridIdentity {
+            return FfiConverterTypeFfiHybridIdentity.lift(
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_ap2p_ffi_fn_constructor_ffihybrididentity_from_key_seeds(
+        FfiConverterByteArray.lower(`edSeed`),FfiConverterByteArray.lower(`mldsaSeed`),_status)
+}
+    )
+    }
+    
+
+        
+    @Throws(FfiException::class) fun `fromKeySeedsB64url`(`edSeedB64url`: kotlin.String, `mldsaSeedB64url`: kotlin.String): FfiHybridIdentity {
+            return FfiConverterTypeFfiHybridIdentity.lift(
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_ap2p_ffi_fn_constructor_ffihybrididentity_from_key_seeds_b64url(
+        FfiConverterString.lower(`edSeedB64url`),FfiConverterString.lower(`mldsaSeedB64url`),_status)
+}
+    )
+    }
+    
+
+        
     @Throws(FfiException::class) fun `fromSeed`(`seed`: kotlin.ByteArray, `cfg`: FfiNamespaceConfig): FfiHybridIdentity {
             return FfiConverterTypeFfiHybridIdentity.lift(
     uniffiRustCallWithError(FfiException) { _status ->
@@ -5378,15 +5508,25 @@ public interface FfiMailboxEngineInterface {
     
     fun `dispose`()
     
+    fun `exportCursorsJson`(): kotlin.String
+    
+    fun `importCursorsJson`(`cursorsJson`: kotlin.String)
+    
     fun `ingestPolledForJson`(`endpointId`: kotlin.String, `bucket`: kotlin.String, `oldestSeq`: kotlin.String?, `itemsJson`: kotlin.String): kotlin.String
     
+    fun `ingestPolledItemsForJson`(`endpointId`: kotlin.String, `bucket`: kotlin.String, `oldestSeq`: kotlin.String?, `itemsJson`: kotlin.String): kotlin.String
+    
     fun `ingestPolledJson`(`bucket`: kotlin.String, `oldestSeq`: kotlin.String?, `itemsJson`: kotlin.String): kotlin.String
+    
+    fun `openBlobInBucketJson`(`bucket`: kotlin.String, `blob`: kotlin.ByteArray): kotlin.String?
     
     fun `pollTargetsForJson`(`endpointId`: kotlin.String, `nowUnixS`: kotlin.ULong): kotlin.String
     
     fun `pollTargetsJson`(`nowUnixS`: kotlin.ULong): kotlin.String
     
     fun `redactedString`(): kotlin.String
+    
+    fun `setCursorFor`(`endpointId`: kotlin.String, `bucket`: kotlin.String, `seqDecimal`: kotlin.String)
     
     companion object
 }
@@ -5530,11 +5670,49 @@ open class FfiMailboxEngine: Disposable, AutoCloseable, FfiMailboxEngineInterfac
     
 
     
+    @Throws(FfiException::class)override fun `exportCursorsJson`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_ap2p_ffi_fn_method_ffimailboxengine_export_cursors_json(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `importCursorsJson`(`cursorsJson`: kotlin.String)
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_ap2p_ffi_fn_method_ffimailboxengine_import_cursors_json(
+        it, FfiConverterString.lower(`cursorsJson`),_status)
+}
+    }
+    
+    
+
+    
     @Throws(FfiException::class)override fun `ingestPolledForJson`(`endpointId`: kotlin.String, `bucket`: kotlin.String, `oldestSeq`: kotlin.String?, `itemsJson`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
     callWithPointer {
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_ap2p_ffi_fn_method_ffimailboxengine_ingest_polled_for_json(
+        it, FfiConverterString.lower(`endpointId`),FfiConverterString.lower(`bucket`),FfiConverterOptionalString.lower(`oldestSeq`),FfiConverterString.lower(`itemsJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `ingestPolledItemsForJson`(`endpointId`: kotlin.String, `bucket`: kotlin.String, `oldestSeq`: kotlin.String?, `itemsJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_ap2p_ffi_fn_method_ffimailboxengine_ingest_polled_items_for_json(
         it, FfiConverterString.lower(`endpointId`),FfiConverterString.lower(`bucket`),FfiConverterOptionalString.lower(`oldestSeq`),FfiConverterString.lower(`itemsJson`),_status)
 }
     }
@@ -5549,6 +5727,19 @@ open class FfiMailboxEngine: Disposable, AutoCloseable, FfiMailboxEngineInterfac
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_ap2p_ffi_fn_method_ffimailboxengine_ingest_polled_json(
         it, FfiConverterString.lower(`bucket`),FfiConverterOptionalString.lower(`oldestSeq`),FfiConverterString.lower(`itemsJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `openBlobInBucketJson`(`bucket`: kotlin.String, `blob`: kotlin.ByteArray): kotlin.String? {
+            return FfiConverterOptionalString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_ap2p_ffi_fn_method_ffimailboxengine_open_blob_in_bucket_json(
+        it, FfiConverterString.lower(`bucket`),FfiConverterByteArray.lower(`blob`),_status)
 }
     }
     )
@@ -5591,6 +5782,18 @@ open class FfiMailboxEngine: Disposable, AutoCloseable, FfiMailboxEngineInterfac
     }
     )
     }
+    
+
+    
+    @Throws(FfiException::class)override fun `setCursorFor`(`endpointId`: kotlin.String, `bucket`: kotlin.String, `seqDecimal`: kotlin.String)
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_ap2p_ffi_fn_method_ffimailboxengine_set_cursor_for(
+        it, FfiConverterString.lower(`endpointId`),FfiConverterString.lower(`bucket`),FfiConverterString.lower(`seqDecimal`),_status)
+}
+    }
+    
     
 
     
@@ -7743,6 +7946,8 @@ public interface FfiRoomEngineInterface {
     
     fun `dispose`()
     
+    fun `drainPendingCommandsJson`(): kotlin.String
+    
     fun `enableMedia`(`nowMs`: kotlin.ULong, `enabled`: kotlin.Boolean): kotlin.String
     
     fun `exportRevocationsInto`(`store`: FfiRevocationStore)
@@ -7767,7 +7972,11 @@ public interface FfiRoomEngineInterface {
     
     fun `peerMediaRtcPolicy`(`peerId`: kotlin.String, `nowMs`: kotlin.ULong): FfiMediaRtcPolicy
     
+    fun `peerPublicKeysJson`(`peerId`: kotlin.String): kotlin.String?
+    
     fun `peerSafetyNumber`(`peerId`: kotlin.String, `nowMs`: kotlin.ULong): List<kotlin.String>?
+    
+    fun `peerTransport`(`peerId`: kotlin.String): kotlin.String?
     
     fun `pinRoot`(`rootFpHex`: kotlin.String)
     
@@ -7786,6 +7995,10 @@ public interface FfiRoomEngineInterface {
     fun `selfDelegationUsable`(`nowMs`: kotlin.ULong): kotlin.Boolean
     
     fun `selfPeerId`(): kotlin.String
+    
+    fun `sendBinaryToJson`(`nowMs`: kotlin.ULong, `to`: kotlin.String, `data`: kotlin.ByteArray): kotlin.String
+    
+    fun `sendJsonToJson`(`nowMs`: kotlin.ULong, `to`: kotlin.String, `payloadJson`: kotlin.String): kotlin.String
     
     fun `sendMediaSignalJson`(`nowMs`: kotlin.ULong, `to`: kotlin.String, `payloadJson`: kotlin.String): kotlin.String
     
@@ -7893,6 +8106,19 @@ open class FfiRoomEngine: Disposable, AutoCloseable, FfiRoomEngineInterface {
 }
     }
     
+    
+
+    
+    @Throws(FfiException::class)override fun `drainPendingCommandsJson`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_ap2p_ffi_fn_method_ffiroomengine_drain_pending_commands_json(
+        it, _status)
+}
+    }
+    )
+    }
     
 
     
@@ -8050,12 +8276,38 @@ open class FfiRoomEngine: Disposable, AutoCloseable, FfiRoomEngineInterface {
     
 
     
+    @Throws(FfiException::class)override fun `peerPublicKeysJson`(`peerId`: kotlin.String): kotlin.String? {
+            return FfiConverterOptionalString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_ap2p_ffi_fn_method_ffiroomengine_peer_public_keys_json(
+        it, FfiConverterString.lower(`peerId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(FfiException::class)override fun `peerSafetyNumber`(`peerId`: kotlin.String, `nowMs`: kotlin.ULong): List<kotlin.String>? {
             return FfiConverterOptionalSequenceString.lift(
     callWithPointer {
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_ap2p_ffi_fn_method_ffiroomengine_peer_safety_number(
         it, FfiConverterString.lower(`peerId`),FfiConverterULong.lower(`nowMs`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `peerTransport`(`peerId`: kotlin.String): kotlin.String? {
+            return FfiConverterOptionalString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_ap2p_ffi_fn_method_ffiroomengine_peer_transport(
+        it, FfiConverterString.lower(`peerId`),_status)
 }
     }
     )
@@ -8171,6 +8423,32 @@ open class FfiRoomEngine: Disposable, AutoCloseable, FfiRoomEngineInterface {
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_ap2p_ffi_fn_method_ffiroomengine_self_peer_id(
         it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `sendBinaryToJson`(`nowMs`: kotlin.ULong, `to`: kotlin.String, `data`: kotlin.ByteArray): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_ap2p_ffi_fn_method_ffiroomengine_send_binary_to_json(
+        it, FfiConverterULong.lower(`nowMs`),FfiConverterString.lower(`to`),FfiConverterByteArray.lower(`data`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `sendJsonToJson`(`nowMs`: kotlin.ULong, `to`: kotlin.String, `payloadJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_ap2p_ffi_fn_method_ffiroomengine_send_json_to_json(
+        it, FfiConverterULong.lower(`nowMs`),FfiConverterString.lower(`to`),FfiConverterString.lower(`payloadJson`),_status)
 }
     }
     )
@@ -10779,6 +11057,14 @@ sealed class FfiException: kotlin.Exception() {
             get() = "msg=${ `msg` }"
     }
     
+    class PeerNotFound(
+        
+        val `peerId`: kotlin.String
+        ) : FfiException() {
+        override val message
+            get() = "peerId=${ `peerId` }"
+    }
+    
     class Disposed(
         ) : FfiException() {
         override val message
@@ -10807,7 +11093,10 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
             2 -> FfiException.Crypto(
                 FfiConverterString.read(buf),
                 )
-            3 -> FfiException.Disposed()
+            3 -> FfiException.PeerNotFound(
+                FfiConverterString.read(buf),
+                )
+            4 -> FfiException.Disposed()
             else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
         }
     }
@@ -10823,6 +11112,11 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
                 + FfiConverterString.allocationSize(value.`msg`)
+            )
+            is FfiException.PeerNotFound -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.`peerId`)
             )
             is FfiException.Disposed -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
@@ -10843,8 +11137,13 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
                 FfiConverterString.write(value.`msg`, buf)
                 Unit
             }
-            is FfiException.Disposed -> {
+            is FfiException.PeerNotFound -> {
                 buf.putInt(3)
+                FfiConverterString.write(value.`peerId`, buf)
+                Unit
+            }
+            is FfiException.Disposed -> {
+                buf.putInt(4)
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
