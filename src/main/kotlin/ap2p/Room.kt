@@ -349,6 +349,10 @@ class Room private constructor(
     private val openSockets = ConcurrentHashMap<Int, WebSocket>()
     private val socketOpenedAtNs = ConcurrentHashMap<Int, Long>()
     private val connectingEps = ConcurrentHashMap.newKeySet<Int>()
+    private val connectGens = ConcurrentHashMap<Int, Long>()
+    private val nextConnectGen = java.util.concurrent.atomic.AtomicLong(1L)
+    private val connectingSockets = ConcurrentHashMap<Int, WebSocket>()
+    private val peerPcGens = ConcurrentHashMap<String, Long>()
     private val reconnectJobs = ConcurrentHashMap<Int, Job>()
     private val reconnectAttempts = ConcurrentHashMap<Int, Int>()
     private val fatalEps = ConcurrentHashMap.newKeySet<Int>()
@@ -482,6 +486,9 @@ class Room private constructor(
             try {
                 val roomId = room.roomId
                 resolved.forEachIndexed { idx, ep ->
+                    val gen = room.nextConnectGen.getAndIncrement()
+                    room.connectGens[idx] = gen
+                    room.connectingEps.add(idx)
                     val client = buildOkHttpClient(ep.proxy, ep.hostHeader)
                     room.okHttpClients[idx] = client
                     val reqBuilder = Request.Builder().url(ep.wsUrl)
@@ -492,7 +499,10 @@ class Room private constructor(
                     val listener = object : WebSocketListener() {
                         override fun onOpen(webSocket: WebSocket, response: Response) {
                             opened.set(true)
-                            room.connectingEps.remove(idx)
+                            room.connectingSockets.remove(idx, webSocket)
+                            if (room.connectGens[idx] == gen) {
+                                room.connectingEps.remove(idx)
+                            }
                             room.pendingInitial.updateAndGet { maxOf(0, it - 1) }
                             val join = JsonObject().apply {
                                 addProperty("t", "join")
@@ -502,7 +512,7 @@ class Room private constructor(
                             var duplicate = false
                             var joinFailed = false
                             synchronized(room.socketInstallLock) {
-                                if (room.closed.get() || room.fatalEps.contains(idx) || room.openSockets.containsKey(idx)) {
+                                if (room.closed.get() || room.fatalEps.contains(idx) || room.connectGens[idx] != gen || room.openSockets.containsKey(idx)) {
                                     duplicate = true
                                 } else if (!webSocket.send(ap2pGson.toJson(join))) {
                                     joinFailed = true
@@ -592,8 +602,12 @@ class Room private constructor(
                         }
 
                         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                            room.connectingSockets.remove(idx, webSocket)
                             if (!opened.get()) {
-                                room.connectingEps.remove(idx)
+                                val stillCurrent = room.connectGens[idx] == gen
+                                if (stillCurrent) {
+                                    room.connectingEps.remove(idx)
+                                }
                                 room.pendingInitial.updateAndGet { maxOf(0, it - 1) }
                                 val err = Ap2pException("WebSocket connect failed: ${t.message}", t)
                                 var shouldRetry = false
@@ -613,7 +627,7 @@ class Room private constructor(
                                                 ready.completeExceptionally(lastErr ?: err)
                                             }
                                         }
-                                    } else if (!room.closed.get()) {
+                                    } else if (stillCurrent && !room.closed.get()) {
                                         shouldRetry = room.options.autoReconnect && !room.fatalEps.contains(idx)
                                         shouldClose = !shouldRetry && room.openSockets.isEmpty() && room.pendingInitial.get() == 0 && room.reconnectJobs.isEmpty() && room.connectingEps.isEmpty()
                                     }
@@ -628,8 +642,11 @@ class Room private constructor(
                             }
                         }
                     }
-                    room.connectingEps.add(idx)
-                    allWs[idx] = client.newWebSocket(reqBuilder.build(), listener)
+                    val ws = client.newWebSocket(reqBuilder.build(), listener)
+                    allWs[idx] = ws
+                    if (room.connectGens[idx] == gen && !opened.get()) {
+                        room.connectingSockets[idx] = ws
+                    }
                 }
                 ready.await()
                 room.emitJoinedStatus()
@@ -724,6 +741,8 @@ class Room private constructor(
             idx >= resolvedEndpoints.size
         ) return
         if (!connectingEps.add(idx)) return
+        val gen = nextConnectGen.getAndIncrement()
+        connectGens[idx] = gen
         val ep = resolvedEndpoints[idx]
         val client = okHttpClients.computeIfAbsent(idx) { buildOkHttpClient(ep.proxy, ep.hostHeader) }
         val reqBuilder = Request.Builder().url(ep.wsUrl)
@@ -734,6 +753,7 @@ class Room private constructor(
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 opened.set(true)
+                connectingSockets.remove(idx, webSocket)
                 val join = JsonObject().apply {
                     addProperty("t", "join")
                     addProperty("room", roomId)
@@ -742,7 +762,7 @@ class Room private constructor(
                 var duplicate = false
                 var joinFailed = false
                 synchronized(socketInstallLock) {
-                    if (closed.get() || fatalEps.contains(idx) || openSockets.containsKey(idx)) {
+                    if (closed.get() || fatalEps.contains(idx) || connectGens[idx] != gen || openSockets.containsKey(idx)) {
                         duplicate = true
                     } else if (!webSocket.send(ap2pGson.toJson(join))) {
                         joinFailed = true
@@ -751,7 +771,9 @@ class Room private constructor(
                         socketOpenedAtNs[idx] = System.nanoTime()
                     }
                 }
-                connectingEps.remove(idx)
+                if (connectGens[idx] == gen) {
+                    connectingEps.remove(idx)
+                }
                 if (duplicate) {
                     webSocket.close(1000, "duplicate")
                     return
@@ -774,24 +796,33 @@ class Room private constructor(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                connectingSockets.remove(idx, webSocket)
                 if (!opened.get()) {
-                    connectingEps.remove(idx)
-                    scheduleReconnect(idx)
+                    if (connectGens[idx] == gen) {
+                        connectingEps.remove(idx)
+                        scheduleReconnect(idx)
+                    }
                 } else {
                     handleEndpointClosed(idx, webSocket)
                 }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                connectingSockets.remove(idx, webSocket)
                 if (!opened.get()) {
-                    connectingEps.remove(idx)
-                    scheduleReconnect(idx)
+                    if (connectGens[idx] == gen) {
+                        connectingEps.remove(idx)
+                        scheduleReconnect(idx)
+                    }
                 } else {
                     handleEndpointClosed(idx, webSocket)
                 }
             }
         }
-        client.newWebSocket(reqBuilder.build(), listener)
+        val ws = client.newWebSocket(reqBuilder.build(), listener)
+        if (connectGens[idx] == gen && !opened.get()) {
+            connectingSockets[idx] = ws
+        }
     }
 
     fun wake() {
@@ -822,6 +853,9 @@ class Room private constructor(
         for (idx in resolvedEndpoints.indices) {
             if (!openSockets.containsKey(idx)) {
                 reconnectJobs.remove(idx)?.cancel()
+                connectGens[idx] = nextConnectGen.getAndIncrement()
+                connectingEps.remove(idx)
+                connectingSockets.remove(idx)?.let { runCatching { it.cancel() } }
                 reconnectAttempts[idx] = 0
                 attemptReconnect(idx)
             }
@@ -1028,6 +1062,15 @@ class Room private constructor(
 
     private fun feedLocked(input: JsonObject, deferred: MutableList<() -> Unit>) {
         if (closed.get()) return
+        if (input.has("pc_gen")) {
+            val gen = runCatching { input.remove("pc_gen").asLong }.getOrNull()
+            val pid = when {
+                input.has("peer_id") && !input.get("peer_id").isJsonNull -> input.get("peer_id").asString
+                input.has("from") && !input.get("from").isJsonNull -> input.get("from").asString
+                else -> null
+            }
+            if (gen != null && pid != null && peerPcGens[pid] != gen) return
+        }
         val nowMs = System.currentTimeMillis().toULong()
         val cmdsStr = try {
             wrapFfi { engine.handleInputJson(nowMs, ap2pGson.toJson(input)) }
@@ -1042,7 +1085,7 @@ class Room private constructor(
     }
 
     private fun dispatchCmdsLocked(cmds: JsonArray, deferred: MutableList<() -> Unit>) {
-        val promote = mutableListOf<String>()
+        val trustUpdates = mutableListOf<Pair<String, Boolean>>()
 
         for (el in cmds) {
             val c = el.asJsonObject
@@ -1087,25 +1130,31 @@ class Room private constructor(
                     val label = c.get("channel_label").asString
                     val relayOnly = c.get("relay_only").asBoolean
                     val iceRestart = c.get("ice_restart").asBoolean
+                    peers.remove(remote)?.let { old -> deferred.add { old.close() } }
+                    val pcGen = (peerPcGens[remote] ?: 0L) + 1L
+                    peerPcGens[remote] = pcGen
                     val cbs = RtcCallbacks(
                         onLocalOffer = { sdp ->
-                            scheduleFeed(JsonObject().apply {
+                            if (peerPcGens[remote] == pcGen) scheduleFeed(JsonObject().apply {
                                 addProperty("type", "local_offer")
                                 addProperty("peer_id", remote)
                                 addProperty("sdp", sdp)
+                                addProperty("pc_gen", pcGen)
                             })
                         },
                         onLocalAnswer = { sdp ->
-                            scheduleFeed(JsonObject().apply {
+                            if (peerPcGens[remote] == pcGen) scheduleFeed(JsonObject().apply {
                                 addProperty("type", "local_answer")
                                 addProperty("peer_id", remote)
                                 addProperty("sdp", sdp)
+                                addProperty("pc_gen", pcGen)
                             })
                         },
                         onLocalIceCandidate = { cand ->
-                            scheduleFeed(JsonObject().apply {
+                            if (peerPcGens[remote] == pcGen) scheduleFeed(JsonObject().apply {
                                 addProperty("type", "local_ice_candidate")
                                 addProperty("peer_id", remote)
+                                addProperty("pc_gen", pcGen)
                                 if (cand != null) {
                                     addProperty("candidate", cand.candidate)
                                     cand.sdpMid?.let { addProperty("sdp_mid", it) }
@@ -1116,29 +1165,33 @@ class Room private constructor(
                             })
                         },
                         onDcOpen = {
-                            scheduleFeed(JsonObject().apply {
+                            if (peerPcGens[remote] == pcGen) scheduleFeed(JsonObject().apply {
                                 addProperty("type", "dc_open")
                                 addProperty("peer_id", remote)
+                                addProperty("pc_gen", pcGen)
                             })
                         },
                         onDcClosed = {
-                            scheduleFeed(JsonObject().apply {
+                            if (peerPcGens[remote] == pcGen) scheduleFeed(JsonObject().apply {
                                 addProperty("type", "dc_closed")
                                 addProperty("peer_id", remote)
+                                addProperty("pc_gen", pcGen)
                             })
                         },
                         onDcText = { text ->
-                            scheduleFeed(JsonObject().apply {
+                            if (peerPcGens[remote] == pcGen) scheduleFeed(JsonObject().apply {
                                 addProperty("type", "dc_text")
                                 addProperty("from", remote)
                                 addProperty("text", text)
+                                addProperty("pc_gen", pcGen)
                             })
                         },
                         onDcBinary = { data ->
-                            scheduleFeed(JsonObject().apply {
+                            if (peerPcGens[remote] == pcGen) scheduleFeed(JsonObject().apply {
                                 addProperty("type", "dc_binary")
                                 addProperty("from", remote)
                                 addProperty("data_b64", Base64.getEncoder().encodeToString(data))
+                                addProperty("pc_gen", pcGen)
                             })
                         },
                     )
@@ -1177,7 +1230,9 @@ class Room private constructor(
                     }
                 }
                 "close_peer_connection" -> {
-                    val a = peers.remove(c.get("peer_id").asString)
+                    val remote = c.get("peer_id").asString
+                    peerPcGens[remote] = (peerPcGens[remote] ?: 0L) + 1L
+                    val a = peers.remove(remote)
                     if (a != null) deferred.add { a.close() }
                 }
                 "emit_peer_verified" -> {
@@ -1202,9 +1257,8 @@ class Room private constructor(
                     if (pks != null) peerKeys[remote] = pks
                     emitEvent(RoomEvent.PeerVerified(remote, fp, pks, delInfo))
                     refreshPeerTransport(remote)
-                    if (runCatching { options.allowsDirect(remote, fp) }.getOrDefault(false)) {
-                        promote.add(remote)
-                    }
+                    val trusted = runCatching { options.allowsDirect(remote, fp) }.getOrDefault(false)
+                    trustUpdates.add(remote to trusted)
                 }
                 "emit_identity_revoked" -> {
                     val rootEl = c.get("root")
@@ -1230,6 +1284,7 @@ class Room private constructor(
                 }
                 "emit_peer_left" -> {
                     val left = c.get("peer_id").asString
+                    peerPcGens[left] = (peerPcGens[left] ?: 0L) + 1L
                     peerTransports.remove(left)
                     peerFps.remove(left)
                     peerKeys.remove(left)
@@ -1260,12 +1315,12 @@ class Room private constructor(
                 )
             }
         }
-        promote.forEach { target ->
+        trustUpdates.forEach { (target, trusted) ->
             feedLocked(
                 JsonObject().apply {
                     addProperty("type", "set_peer_direct_trust")
                     addProperty("peer_id", target)
-                    addProperty("trusted", true)
+                    addProperty("trusted", trusted)
                 },
                 deferred,
             )
@@ -1480,10 +1535,14 @@ class Room private constructor(
             rtcQueue.close()
             reconnectJobs.values.forEach { it.cancel() }
             reconnectJobs.clear()
+            connectingSockets.values.forEach { runCatching { it.cancel() } }
+            connectingSockets.clear()
+            connectingEps.clear()
             fatalEps.clear()
             scope.cancel()
             peers.values.forEach { runCatching { it.close() } }
             peers.clear()
+            peerPcGens.clear()
             openSockets.values.forEach { ws -> runCatching { ws.send("""{"t":"leave"}""") } }
         } finally {
             openSockets.values.forEach { ws -> runCatching { ws.close(1000, "bye") } }

@@ -309,6 +309,56 @@ class ParityUpgradeTest {
     }
 
     @Test
+    fun wakeCancelsStalledInFlightConnect() = runBlocking {
+        ParityRelay(rejectCode = null, closeOnReject = false).use { relay ->
+            val relayPort = relay.url.substringAfterLast(':').substringBefore('/').toInt()
+            val stall = java.util.concurrent.atomic.AtomicBoolean(false)
+            val active = java.util.concurrent.CopyOnWriteArrayList<java.net.Socket>()
+            val server = java.net.ServerSocket(0, 32, java.net.InetAddress.getByName("127.0.0.1"))
+            val pool = Executors.newCachedThreadPool()
+            pool.submit {
+                while (!server.isClosed) {
+                    val c = try { server.accept() } catch (_: Exception) { break }
+                    active.add(c)
+                    if (stall.get()) continue
+                    pool.submit {
+                        val up = try { java.net.Socket("127.0.0.1", relayPort) } catch (_: Exception) {
+                            runCatching { c.close() }; return@submit
+                        }
+                        active.add(up)
+                        pool.submit { runCatching { c.getInputStream().copyTo(up.getOutputStream()) }; runCatching { up.close() } }
+                        runCatching { up.getInputStream().copyTo(c.getOutputStream()) }
+                        runCatching { c.close() }
+                    }
+                }
+            }
+            val cfg = NamespaceConfig("parity-kt-stall")
+            val sec = RoomSecret.generate()
+            val room = Room.connect(RoomOptions(wsUrl = "ws://127.0.0.1:${server.localPort}/ws", config = cfg, secret = sec))
+            try {
+                val st = mutableListOf<RoomEvent>()
+                waitEvent(room, st) { it is RoomEvent.ConnectionStatusChanged && it.status.state == "joined" }
+                stall.set(true)
+                active.forEach { runCatching { it.close() } }
+                active.clear()
+                delay(900L)
+                stall.set(false)
+                val t0 = System.currentTimeMillis()
+                room.wake()
+                waitEvent(room, st, timeoutMs = 2500L) {
+                    it is RoomEvent.ConnectionStatusChanged && it.status.state == "joined" && it.status.activeEndpoints == 1
+                }
+                assertTrue(System.currentTimeMillis() - t0 < 2500L)
+            } finally {
+                room.close(); sec.close(); cfg.close()
+                active.forEach { runCatching { it.close() } }
+                runCatching { server.close() }
+                pool.shutdownNow()
+            }
+        }
+    }
+
+    @Test
     fun mailboxCursorsReplaySharedProviderOrigin401AndTurn() = runBlocking {
         val lock = Any()
         var mintCalls = 0
