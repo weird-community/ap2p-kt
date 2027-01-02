@@ -172,6 +172,8 @@ data class RoomOptions(
     val allowsDirect: (String, Fingerprint?) -> Boolean = { _, _ -> false },
     val autoReconnect: Boolean = true,
     val maxReconnectDelayMs: Long = 30_000L,
+    val pingTimeoutMs: Long = 12_000L,
+    val wakeProbeTimeoutMs: Long = 3_500L,
 ) {
     fun resolveEndpoints(): List<RoomEndpoint> {
         val resolved = if (endpoints.isNotEmpty()) {
@@ -248,16 +250,26 @@ private class BoundedEventChannel(
                     queue.addLast(RoomEvent.EventsDropped(droppedCount))
                     droppedCount = 0
                 }
-                if (stateCount >= maxState && queue.isNotEmpty()) {
+                var headEvicted = 0
+                while ((stateCount >= maxState || queue.size >= maxData + maxState) && queue.isNotEmpty()) {
                     val old = queue.removeFirst()
                     if (isData(old)) {
                         dataCount--
-                        droppedCount++
+                        headEvicted++
                     } else if (old is RoomEvent.EventsDropped) {
-                        droppedCount += old.count
+                        headEvicted += old.count
                     } else {
                         stateCount--
-                        droppedCount++
+                        headEvicted++
+                    }
+                }
+                if (headEvicted > 0) {
+                    val front = queue.firstOrNull()
+                    if (front is RoomEvent.EventsDropped) {
+                        queue.removeFirst()
+                        queue.addFirst(RoomEvent.EventsDropped(front.count + headEvicted))
+                    } else {
+                        queue.addFirst(RoomEvent.EventsDropped(headEvicted))
                     }
                 }
                 queue.addLast(event)
@@ -343,11 +355,88 @@ class Room private constructor(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val rtcQueue = Channel<JsonObject>(MAX_RTC_QUEUE, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     private val feedLock = Any()
+    private val outLock = Object()
+    private val outQueue = ArrayDeque<() -> Unit>()
+    private var outDraining = false
+    private var outClosed = false
+    private var outDrainerThread: Thread? = null
+
+    private fun enqueueOutOps(ops: List<() -> Unit>) {
+        if (ops.isEmpty()) return
+        synchronized(outLock) {
+            if (outClosed) return
+            outQueue.addAll(ops)
+        }
+    }
+
+    private fun drainOutOps(waitForDrainMs: Long = 0L) {
+        val me = Thread.currentThread()
+        val deadlineNs = if (waitForDrainMs > 0L) System.nanoTime() + waitForDrainMs * 1_000_000L else 0L
+        synchronized(outLock) {
+            if (outDraining && outDrainerThread === me) return
+            if (waitForDrainMs <= 0L && Thread.holdsLock(feedLock)) return
+            while (outDraining) {
+                if (waitForDrainMs > 0L) {
+                    val remMs = (deadlineNs - System.nanoTime()) / 1_000_000L
+                    if (remMs <= 0L) return
+                    try {
+                        outLock.wait(remMs)
+                    } catch (_: InterruptedException) {
+                        me.interrupt()
+                        return
+                    }
+                } else {
+                    if (closed.get()) return
+                    try {
+                        outLock.wait()
+                    } catch (_: InterruptedException) {
+                        me.interrupt()
+                        return
+                    }
+                }
+            }
+            if (outQueue.isEmpty()) return
+            outDraining = true
+            outDrainerThread = me
+        }
+        try {
+            while (true) {
+                if (waitForDrainMs > 0L && System.nanoTime() >= deadlineNs) {
+                    synchronized(outLock) {
+                        outDraining = false
+                        outDrainerThread = null
+                        outLock.notifyAll()
+                    }
+                    return
+                }
+                val fn: () -> Unit = synchronized(outLock) {
+                    if (outQueue.isEmpty()) {
+                        outDraining = false
+                        outDrainerThread = null
+                        outLock.notifyAll()
+                        return
+                    }
+                    outQueue.removeFirst()
+                }
+                runCatching { fn() }
+            }
+        } catch (t: Throwable) {
+            synchronized(outLock) {
+                outDraining = false
+                outDrainerThread = null
+                outLock.notifyAll()
+            }
+            throw t
+        }
+    }
     private val rosterLock = Any()
     private val socketInstallLock = Any()
     private val endpointRosters = mutableMapOf<Int, MutableList<String>>()
     private val openSockets = ConcurrentHashMap<Int, WebSocket>()
     private val socketOpenedAtNs = ConcurrentHashMap<Int, Long>()
+    private val pingDeadlinesNs = ConcurrentHashMap<Int, Long>()
+    private val wakeProbeActive = ConcurrentHashMap.newKeySet<Int>()
+    private val probeJobs = ConcurrentHashMap<Int, Job>()
     private val connectingEps = ConcurrentHashMap.newKeySet<Int>()
     private val connectGens = ConcurrentHashMap<Int, Long>()
     private val nextConnectGen = java.util.concurrent.atomic.AtomicLong(1L)
@@ -367,6 +456,8 @@ class Room private constructor(
     @Volatile
     private var resolvedEndpoints: List<RoomEndpoint> = emptyList()
     private val maxReconnectDelayMs: Long = maxOf(250L, options.maxReconnectDelayMs)
+    private val pingTimeoutMs: Long = maxOf(200L, options.pingTimeoutMs)
+    private val wakeProbeTimeoutMs: Long = maxOf(100L, options.wakeProbeTimeoutMs)
     @Volatile
     private var lastRevGen: ULong = 0uL
     @Volatile
@@ -780,7 +871,11 @@ class Room private constructor(
                 }
                 if (joinFailed) {
                     webSocket.cancel()
-                    scheduleReconnect(idx)
+                    if (options.autoReconnect && !fatalEps.contains(idx)) {
+                        scheduleReconnect(idx)
+                    } else if (openSockets.isEmpty() && pendingInitial.get() == 0 && reconnectJobs.isEmpty() && connectingEps.isEmpty()) {
+                        emitWsClosedOnce(if (fatalEps.isEmpty()) "ws_closed" else "relay_rejected")
+                    }
                     return
                 }
                 emitJoinedStatus()
@@ -800,7 +895,11 @@ class Room private constructor(
                 if (!opened.get()) {
                     if (connectGens[idx] == gen) {
                         connectingEps.remove(idx)
-                        scheduleReconnect(idx)
+                        if (options.autoReconnect && !fatalEps.contains(idx)) {
+                            scheduleReconnect(idx)
+                        } else if (openSockets.isEmpty() && pendingInitial.get() == 0 && reconnectJobs.isEmpty() && connectingEps.isEmpty()) {
+                            emitWsClosedOnce(if (fatalEps.isEmpty()) "ws_closed" else "relay_rejected")
+                        }
                     }
                 } else {
                     handleEndpointClosed(idx, webSocket)
@@ -812,7 +911,11 @@ class Room private constructor(
                 if (!opened.get()) {
                     if (connectGens[idx] == gen) {
                         connectingEps.remove(idx)
-                        scheduleReconnect(idx)
+                        if (options.autoReconnect && !fatalEps.contains(idx)) {
+                            scheduleReconnect(idx)
+                        } else if (openSockets.isEmpty() && pendingInitial.get() == 0 && reconnectJobs.isEmpty() && connectingEps.isEmpty()) {
+                            emitWsClosedOnce(if (fatalEps.isEmpty()) "ws_closed" else "relay_rejected")
+                        }
                     }
                 } else {
                     handleEndpointClosed(idx, webSocket)
@@ -825,12 +928,40 @@ class Room private constructor(
         }
     }
 
+    private fun clearPingState(idx: Int) {
+        pingDeadlinesNs.remove(idx)
+        wakeProbeActive.remove(idx)
+        probeJobs.remove(idx)?.cancel()
+    }
+
+    private fun armPingDeadline(idx: Int, ws: WebSocket, isWakeProbe: Boolean) {
+        val nowNs = System.nanoTime()
+        val timeoutMs = if (isWakeProbe) wakeProbeTimeoutMs else pingTimeoutMs
+        val newDeadline = nowNs + timeoutMs * 1_000_000L
+        if (isWakeProbe) wakeProbeActive.add(idx)
+        val existing = pingDeadlinesNs[idx]
+        if (existing != null && existing <= newDeadline) return
+        pingDeadlinesNs[idx] = newDeadline
+        probeJobs.remove(idx)?.cancel()
+        lateinit var job: Job
+        job = scope.launch {
+            delay(timeoutMs)
+            if (!probeJobs.remove(idx, job)) return@launch
+            if (closed.get() || openSockets[idx] !== ws || !pingDeadlinesNs.containsKey(idx)) return@launch
+            val wasWake = wakeProbeActive.contains(idx)
+            clearPingState(idx)
+            handleEndpointClosed(idx, ws, immediateReconnect = wasWake)
+        }
+        probeJobs[idx] = job
+    }
+
     fun wake() {
         if (closed.get()) return
         val wasFatal = fatalEps.toList()
         fatalEps.clear()
         var hadFatalRoster = false
         for (idx in wasFatal) {
+            clearPingState(idx)
             socketOpenedAtNs.remove(idx)
             openSockets.remove(idx)?.let { runCatching { it.cancel() } }
             synchronized(rosterLock) {
@@ -847,9 +978,11 @@ class Room private constructor(
             }
             if (!ws.send("""{"t":"ping"}""")) {
                 dead.add(idx to ws)
+            } else {
+                armPingDeadline(idx, ws, isWakeProbe = true)
             }
         }
-        dead.forEach { (idx, ws) -> handleEndpointClosed(idx, ws) }
+        dead.forEach { (idx, ws) -> handleEndpointClosed(idx, ws, immediateReconnect = true) }
         for (idx in resolvedEndpoints.indices) {
             if (!openSockets.containsKey(idx)) {
                 reconnectJobs.remove(idx)?.cancel()
@@ -882,7 +1015,7 @@ class Room private constructor(
         return out
     }
 
-    private fun handleEndpointClosed(idx: Int, wsRef: WebSocket? = null) {
+    private fun handleEndpointClosed(idx: Int, wsRef: WebSocket? = null, immediateReconnect: Boolean = false) {
         if (closed.get()) return
         if (wsRef != null) {
             if (!openSockets.remove(idx, wsRef)) return
@@ -890,6 +1023,7 @@ class Room private constructor(
         } else {
             openSockets.remove(idx)?.let { runCatching { it.cancel() } }
         }
+        clearPingState(idx)
         socketOpenedAtNs.remove(idx)
         val hadRoster = synchronized(rosterLock) {
             endpointRosters.remove(idx) != null
@@ -897,7 +1031,21 @@ class Room private constructor(
         if (hadRoster) {
             syncRoster()
         }
-        if (options.autoReconnect && !fatalEps.contains(idx)) {
+        if (immediateReconnect && !fatalEps.contains(idx) && idx in resolvedEndpoints.indices) {
+            reconnectJobs.remove(idx)?.cancel()
+            connectGens[idx] = nextConnectGen.getAndIncrement()
+            connectingEps.remove(idx)
+            connectingSockets.remove(idx)?.let { runCatching { it.cancel() } }
+            reconnectAttempts[idx] = 0
+            if (openSockets.isEmpty()) {
+                emitEvent(
+                    RoomEvent.ConnectionStatusChanged(
+                        RoomConnectionStatus(state = "reconnecting", attempt = 1, totalEndpoints = resolvedEndpoints.size)
+                    )
+                )
+            }
+            attemptReconnect(idx)
+        } else if (options.autoReconnect && !fatalEps.contains(idx)) {
             scheduleReconnect(idx)
         } else if (openSockets.isEmpty() && pendingInitial.get() == 0 && reconnectJobs.isEmpty() && connectingEps.isEmpty()) {
             emitWsClosedOnce(if (fatalEps.isEmpty()) "ws_closed" else "relay_rejected")
@@ -931,15 +1079,17 @@ class Room private constructor(
                                     val cmdsStr = wrapFfi { engine.syncFromRevocationsJson(System.currentTimeMillis().toULong(), rev.raw) }
                                     lastRevGen = gen
                                     dispatchCmdsLocked(ap2pGson.fromJson(cmdsStr, JsonArray::class.java), deferred)
+                                    enqueueOutOps(deferred)
                                 }
                             }
-                            deferred.forEach { fn -> runCatching { fn() } }
+                            drainOutOps()
                         }
                     }
                 }
                 feed(JsonObject().apply { addProperty("type", "timer_tick") })
                 val nowNs = System.nanoTime()
-                if (nowNs - lastPingNs >= 20_000_000_000L) {
+                val pingIntervalNs = minOf(20_000_000_000L, pingTimeoutMs * 2_000_000L)
+                if (nowNs - lastPingNs >= pingIntervalNs) {
                     lastPingNs = nowNs
                     val dead = mutableListOf<Pair<Int, WebSocket>>()
                     for ((idx, ws) in openSockets.entries) {
@@ -949,6 +1099,8 @@ class Room private constructor(
                         }
                         if (!ws.send("""{"t":"ping"}""")) {
                             dead.add(idx to ws)
+                        } else {
+                            armPingDeadline(idx, ws, isWakeProbe = false)
                         }
                     }
                     dead.forEach { (idx, ws) -> handleEndpointClosed(idx, ws) }
@@ -961,7 +1113,18 @@ class Room private constructor(
         if (closed.get()) return
         if (wsRef != null && openSockets[idx] !== wsRef) return
         val msg = try { ap2pGson.fromJson(raw, JsonObject::class.java) } catch (_: Exception) { return }
-        when (msg.get("t")?.asString) {
+        val kind = msg.get("t")?.takeIf { !it.isJsonNull }?.asString
+            ?: msg.get("type")?.takeIf { !it.isJsonNull }?.asString
+        val errCode = msg.get("code")?.takeIf { !it.isJsonNull }?.asString
+        val isRateLimitedErr = kind == "error" && (errCode == "rate-limited" || errCode == "app-rate-limited")
+        if (!wakeProbeActive.contains(idx) || kind == "pong" || isRateLimitedErr) {
+            clearPingState(idx)
+        }
+        when (kind) {
+            "pong" -> {
+                reconnectAttempts[idx] = 0
+                return
+            }
             "error" -> {
                 val code = msg.get("code")?.takeIf { !it.isJsonNull }?.asString ?: "unknown"
                 val emsg = msg.get("message")?.takeIf { !it.isJsonNull }?.asString
@@ -1037,16 +1200,18 @@ class Room private constructor(
                 },
                 deferred,
             )
+            enqueueOutOps(deferred)
         }
-        deferred.forEach { fn -> runCatching { fn() } }
+        drainOutOps()
     }
 
     private fun feed(input: JsonObject) {
         val deferred = mutableListOf<() -> Unit>()
         synchronized(feedLock) {
             feedLocked(input, deferred)
+            enqueueOutOps(deferred)
         }
-        deferred.forEach { fn -> runCatching { fn() } }
+        drainOutOps()
     }
 
     private fun feedChecked(input: JsonObject) {
@@ -1056,8 +1221,9 @@ class Room private constructor(
             val nowMs = System.currentTimeMillis().toULong()
             val cmdsStr = wrapFfi { engine.handleInputJson(nowMs, ap2pGson.toJson(input)) }
             dispatchCmdsLocked(ap2pGson.fromJson(cmdsStr, JsonArray::class.java), deferred)
+            enqueueOutOps(deferred)
         }
-        deferred.forEach { fn -> runCatching { fn() } }
+        drainOutOps()
     }
 
     private fun feedLocked(input: JsonObject, deferred: MutableList<() -> Unit>) {
@@ -1135,7 +1301,7 @@ class Room private constructor(
                     peerPcGens[remote] = pcGen
                     val cbs = RtcCallbacks(
                         onLocalOffer = { sdp ->
-                            if (peerPcGens[remote] == pcGen) scheduleFeed(JsonObject().apply {
+                            scheduleFeed(JsonObject().apply {
                                 addProperty("type", "local_offer")
                                 addProperty("peer_id", remote)
                                 addProperty("sdp", sdp)
@@ -1143,7 +1309,7 @@ class Room private constructor(
                             })
                         },
                         onLocalAnswer = { sdp ->
-                            if (peerPcGens[remote] == pcGen) scheduleFeed(JsonObject().apply {
+                            scheduleFeed(JsonObject().apply {
                                 addProperty("type", "local_answer")
                                 addProperty("peer_id", remote)
                                 addProperty("sdp", sdp)
@@ -1151,7 +1317,7 @@ class Room private constructor(
                             })
                         },
                         onLocalIceCandidate = { cand ->
-                            if (peerPcGens[remote] == pcGen) scheduleFeed(JsonObject().apply {
+                            scheduleFeed(JsonObject().apply {
                                 addProperty("type", "local_ice_candidate")
                                 addProperty("peer_id", remote)
                                 addProperty("pc_gen", pcGen)
@@ -1165,21 +1331,21 @@ class Room private constructor(
                             })
                         },
                         onDcOpen = {
-                            if (peerPcGens[remote] == pcGen) scheduleFeed(JsonObject().apply {
+                            scheduleFeed(JsonObject().apply {
                                 addProperty("type", "dc_open")
                                 addProperty("peer_id", remote)
                                 addProperty("pc_gen", pcGen)
                             })
                         },
                         onDcClosed = {
-                            if (peerPcGens[remote] == pcGen) scheduleFeed(JsonObject().apply {
+                            scheduleFeed(JsonObject().apply {
                                 addProperty("type", "dc_closed")
                                 addProperty("peer_id", remote)
                                 addProperty("pc_gen", pcGen)
                             })
                         },
                         onDcText = { text ->
-                            if (peerPcGens[remote] == pcGen) scheduleFeed(JsonObject().apply {
+                            scheduleFeed(JsonObject().apply {
                                 addProperty("type", "dc_text")
                                 addProperty("from", remote)
                                 addProperty("text", text)
@@ -1187,7 +1353,7 @@ class Room private constructor(
                             })
                         },
                         onDcBinary = { data ->
-                            if (peerPcGens[remote] == pcGen) scheduleFeed(JsonObject().apply {
+                            scheduleFeed(JsonObject().apply {
                                 addProperty("type", "dc_binary")
                                 addProperty("from", remote)
                                 addProperty("data_b64", Base64.getEncoder().encodeToString(data))
@@ -1373,16 +1539,20 @@ class Room private constructor(
         try {
             synchronized(feedLock) {
                 if (closed.get()) throw Ap2pException("room closed")
-                val raw = try {
-                    wrapFfi { engine.sendJsonToJson(System.currentTimeMillis().toULong(), to, ap2pGson.toJson(payload)) }
-                } catch (t: Throwable) {
-                    flushPendingCommandsLocked(deferred)
-                    throw t
+                try {
+                    val raw = try {
+                        wrapFfi { engine.sendJsonToJson(System.currentTimeMillis().toULong(), to, ap2pGson.toJson(payload)) }
+                    } catch (t: Throwable) {
+                        flushPendingCommandsLocked(deferred)
+                        throw t
+                    }
+                    dispatchCmdsLocked(ap2pGson.fromJson(raw, JsonArray::class.java), deferred)
+                } finally {
+                    enqueueOutOps(deferred)
                 }
-                dispatchCmdsLocked(ap2pGson.fromJson(raw, JsonArray::class.java), deferred)
             }
         } finally {
-            deferred.forEach { fn -> runCatching { fn() } }
+            drainOutOps()
         }
     }
 
@@ -1391,16 +1561,20 @@ class Room private constructor(
         try {
             synchronized(feedLock) {
                 if (closed.get()) throw Ap2pException("room closed")
-                val raw = try {
-                    wrapFfi { engine.sendBinaryToJson(System.currentTimeMillis().toULong(), to, data) }
-                } catch (t: Throwable) {
-                    flushPendingCommandsLocked(deferred)
-                    throw t
+                try {
+                    val raw = try {
+                        wrapFfi { engine.sendBinaryToJson(System.currentTimeMillis().toULong(), to, data) }
+                    } catch (t: Throwable) {
+                        flushPendingCommandsLocked(deferred)
+                        throw t
+                    }
+                    dispatchCmdsLocked(ap2pGson.fromJson(raw, JsonArray::class.java), deferred)
+                } finally {
+                    enqueueOutOps(deferred)
                 }
-                dispatchCmdsLocked(ap2pGson.fromJson(raw, JsonArray::class.java), deferred)
             }
         } finally {
-            deferred.forEach { fn -> runCatching { fn() } }
+            drainOutOps()
         }
     }
 
@@ -1501,8 +1675,9 @@ class Room private constructor(
             if (closed.get()) throw Ap2pException("room closed")
             val raw = wrapFfi { engine.rotateMediaEpochJson(System.currentTimeMillis().toULong()) }
             dispatchCmdsLocked(ap2pGson.fromJson(raw, JsonArray::class.java), deferred)
+            enqueueOutOps(deferred)
         }
-        deferred.forEach { fn -> runCatching { fn() } }
+        drainOutOps()
     }
 
     fun outboundMediaKey(): MediaEpochKey {
@@ -1531,11 +1706,22 @@ class Room private constructor(
         else wrapFfi { engine.mediaSafetyNumber(System.currentTimeMillis().toULong()) }
 
     override fun close() {
-        if (!closed.compareAndSet(false, true)) return
+        synchronized(feedLock) {
+            if (!closed.compareAndSet(false, true)) return
+        }
+        synchronized(outLock) {
+            outClosed = true
+            outLock.notifyAll()
+        }
+        drainOutOps(waitForDrainMs = 1000L)
         try {
             rtcQueue.close()
             reconnectJobs.values.forEach { it.cancel() }
             reconnectJobs.clear()
+            probeJobs.values.forEach { it.cancel() }
+            probeJobs.clear()
+            pingDeadlinesNs.clear()
+            wakeProbeActive.clear()
             connectingSockets.values.forEach { runCatching { it.cancel() } }
             connectingSockets.clear()
             connectingEps.clear()

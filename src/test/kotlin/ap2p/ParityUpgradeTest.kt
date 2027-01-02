@@ -7,6 +7,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
@@ -598,6 +599,166 @@ class ParityUpgradeTest {
                     }
                 }
             } finally {
+                cfg.close()
+            }
+        }
+    }
+
+    @Test
+    fun silentRelayWakeProbeFifoEventsAndDskeyRotation(): Unit = runBlocking {
+        ParityRelay().use { relay ->
+            val targetPort = java.net.URI(relay.url).port
+            val blackhole = java.util.concurrent.atomic.AtomicBoolean(false)
+            val fwdServer = java.net.ServerSocket(0, 16, java.net.InetAddress.getByName("127.0.0.1"))
+            val fwdUrl = "ws://127.0.0.1:${fwdServer.localPort}/ws"
+            val fwdRunning = java.util.concurrent.atomic.AtomicBoolean(true)
+            val fwdSockets = java.util.Collections.synchronizedList(mutableListOf<java.net.Socket>())
+            fun cutFwd() {
+                val copy = synchronized(fwdSockets) { fwdSockets.toList().also { fwdSockets.clear() } }
+                copy.forEach { runCatching { it.close() } }
+            }
+            val acceptThread = Thread {
+                while (fwdRunning.get()) {
+                    val client = try { fwdServer.accept() } catch (_: Exception) { break }
+                    Thread {
+                        val up = try { java.net.Socket("127.0.0.1", targetPort) } catch (_: Exception) { runCatching { client.close() }; return@Thread }
+                        fwdSockets.add(client)
+                        fwdSockets.add(up)
+                        val done = java.util.concurrent.CountDownLatch(1)
+                        fun pipe(src: java.net.Socket, dst: java.net.Socket) {
+                            val buf = ByteArray(4096)
+                            try {
+                                val ins = src.getInputStream()
+                                val outs = dst.getOutputStream()
+                                while (true) {
+                                    val n = ins.read(buf)
+                                    if (n <= 0) break
+                                    if (blackhole.get()) continue
+                                    outs.write(buf, 0, n)
+                                    outs.flush()
+                                }
+                            } catch (_: Exception) {}
+                            done.countDown()
+                        }
+                        val t1 = Thread { pipe(client, up) }.apply { isDaemon = true; start() }
+                        val t2 = Thread { pipe(up, client) }.apply { isDaemon = true; start() }
+                        done.await()
+                        runCatching { client.close() }
+                        runCatching { up.close() }
+                    }.apply { isDaemon = true; start() }
+                }
+            }.apply { isDaemon = true; start() }
+            val cfg = NamespaceConfig("parity-kt-v014")
+            try {
+                // 1) Silent blackholed relay detected quickly by wake() probe.
+                val sec = RoomSecret.generate()
+                val rA = Room.connect(RoomOptions(wsUrl = fwdUrl, config = cfg, secret = sec, ipPrivacy = IpPrivacyMode.WS_ONLY, pingTimeoutMs = 500L, wakeProbeTimeoutMs = 250L))
+                val rB = Room.connect(RoomOptions(wsUrl = relay.url, config = cfg, secret = sec, ipPrivacy = IpPrivacyMode.WS_ONLY))
+                val sA = mutableListOf<RoomEvent>()
+                val sB = mutableListOf<RoomEvent>()
+                waitEvent(rA, sA) { it is RoomEvent.PeerVerified && it.peerId == rB.peerId }
+                sA.clear()
+                // 1a) Passive ping timeout WITHOUT wake() (pingTimeoutMs=500 => pingInterval=1000).
+                blackhole.set(true)
+                waitEvent(rA, sA, timeoutMs = 3500L) { it is RoomEvent.ConnectionStatusChanged && it.status.state == "reconnecting" }
+                blackhole.set(false)
+                waitEvent(rA, sA) { it is RoomEvent.ConnectionStatusChanged && it.status.state == "joined" }
+                waitEvent(rA, sA) { it is RoomEvent.PeerVerified && it.peerId == rB.peerId }
+                sA.clear()
+                // 1b) Active wake() probe detects silent blackhole quickly.
+                blackhole.set(true)
+                val t0 = System.nanoTime()
+                rA.wake()
+                waitEvent(rA, sA) { it is RoomEvent.ConnectionStatusChanged && it.status.state == "reconnecting" }
+                assertTrue((System.nanoTime() - t0) < 2_000_000_000L)
+                blackhole.set(false)
+                waitEvent(rA, sA) { it is RoomEvent.ConnectionStatusChanged && it.status.state == "joined" }
+                waitEvent(rA, sA) { it is RoomEvent.PeerVerified && it.peerId == rB.peerId }
+                rA.sendJsonTo(rB.peerId, mapOf("after" to "wake"))
+                waitEvent(rB, sB) { it is RoomEvent.Message && it.payload.toString().contains("wake") }
+                rA.close(); rB.close(); sec.close()
+
+                // 2) Slow consumer FIFO causal ordering across disconnect + reconnect with same peerId.
+                val sec2 = RoomSecret.generate()
+                val fixedB = "000000000000000000000000000000bc"
+                val rA2 = Room.connect(RoomOptions(wsUrl = relay.url, config = cfg, secret = sec2, ipPrivacy = IpPrivacyMode.WS_ONLY))
+                val rBReconn = Room.connect(RoomOptions(wsUrl = fwdUrl, config = cfg, secret = sec2, peerId = fixedB, ipPrivacy = IpPrivacyMode.WS_ONLY))
+                val sBReconn = mutableListOf<RoomEvent>()
+                waitEvent(rBReconn, sBReconn) { it is RoomEvent.PeerVerified && it.peerId == rA2.peerId }
+                delay(50)
+                rBReconn.sendJson(mapOf("seq" to 1))
+                rBReconn.sendJson(mapOf("seq" to 2))
+                delay(150)
+                cutFwd()
+                delay(100)
+                sBReconn.clear()
+                rBReconn.wake()
+                waitEvent(rBReconn, sBReconn) { it is RoomEvent.PeerVerified && it.peerId == rA2.peerId }
+                delay(50)
+                rBReconn.sendJson(mapOf("seq" to 3))
+                delay(200)
+                val order = mutableListOf<String>()
+                while (true) {
+                    val ev = withTimeoutOrNull(120) { rA2.events.receive() } ?: break
+                    when {
+                        ev is RoomEvent.PeerVerified && ev.peerId == fixedB -> order.add("V")
+                        ev is RoomEvent.PeerLeft && ev.peerId == fixedB -> order.add("L")
+                        ev is RoomEvent.Message -> {
+                            val s = ev.payload.toString()
+                            when {
+                                s.contains("1") -> order.add("M1")
+                                s.contains("2") -> order.add("M2")
+                                s.contains("3") -> order.add("M3")
+                            }
+                        }
+                    }
+                }
+                assertEquals(listOf("V", "M1", "M2", "L", "V", "M3"), order)
+                rA2.close(); rBReconn.close(); sec2.close()
+
+                // 3) dskey rotation over DataChannel with skey_rotate_frames = 2 delivers 8/8 binary frames.
+                val offerSdp = "v=0\r\no=- 1 1 IN IP4 198.51.100.1\r\ns=-\r\nt=0 0\r\na=ice-ufrag:aaaa\r\na=ice-pwd:aaaaaaaaaaaaaaaaaaaaaa\r\na=fingerprint:sha-256 00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F\r\na=setup:actpass\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 198.51.100.1\r\na=candidate:1 1 udp 2122260223 198.51.100.1 54321 typ host\r\n"
+                val ansSdp = "v=0\r\no=- 2 1 IN IP4 198.51.100.2\r\ns=-\r\nt=0 0\r\na=ice-ufrag:bbbb\r\na=ice-pwd:bbbbbbbbbbbbbbbbbbbbbb\r\na=fingerprint:sha-256 20:21:22:23:24:25:26:27:28:29:2A:2B:2C:2D:2E:2F:30:31:32:33:34:35:36:37:38:39:3A:3B:3C:3D:3E:3F\r\na=setup:active\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 198.51.100.2\r\na=candidate:1 1 udp 2122260223 198.51.100.2 54322 typ host\r\n"
+                val sec3 = RoomSecret.generate()
+                val idA = "000000000000000000000000000000ac"; val idB = "000000000000000000000000000000bc"
+                val hub = java.util.concurrent.ConcurrentHashMap<String, Pair<RtcCallbacks, java.util.concurrent.atomic.AtomicReference<RtcCallbacks?>>>()
+                val mk: (String) -> RtcFactory = { owner ->
+                    { remote, _, _, _, cb ->
+                        val paired = java.util.concurrent.atomic.AtomicReference<RtcCallbacks?>(null)
+                        val entry = cb to paired
+                        hub["$owner->$remote"] = entry
+                        object : RtcPeerAdapter {
+                            override fun createOffer() { cb.onLocalOffer(offerSdp) }
+                            override fun createAnswer(remoteSdp: String) {
+                                val peer = hub["$remote->$owner"]
+                                if (peer != null) { paired.set(peer.first); peer.second.set(cb) }
+                                cb.onLocalAnswer(ansSdp)
+                                Thread { Thread.sleep(20); cb.onDcOpen(); peer?.first?.onDcOpen() }.start()
+                            }
+                            override fun setRemoteAnswer(remoteSdp: String) {}
+                            override fun addIceCandidate(candidate: IceCandidatePayload?) {}
+                            override fun sendText(text: String) { paired.get()?.onDcText(text) }
+                            override fun sendBinary(data: ByteArray) { paired.get()?.onDcBinary(data) }
+                            override fun close() {}
+                        }
+                    }
+                }
+                val rA3 = Room.connect(RoomOptions(wsUrl = relay.url, config = cfg, secret = sec3, peerId = idA, ipPrivacy = IpPrivacyMode.TRUSTED_DIRECT, limitsJson = """{"skey_rotate_frames":2}""", rtcFactory = mk(idA), allowsDirect = { _, _ -> true }))
+                val rB3 = Room.connect(RoomOptions(wsUrl = relay.url, config = cfg, secret = sec3, peerId = idB, ipPrivacy = IpPrivacyMode.TRUSTED_DIRECT, limitsJson = """{"skey_rotate_frames":2}""", rtcFactory = mk(idB), allowsDirect = { _, _ -> true }))
+                val sA3 = mutableListOf<RoomEvent>(); val sB3 = mutableListOf<RoomEvent>()
+                waitEvent(rA3, sA3) { it is RoomEvent.PeerTransportChanged && it.transport == PeerTransport.DIRECT_RTC }
+                waitEvent(rB3, sB3) { it is RoomEvent.PeerTransportChanged && it.transport == PeerTransport.DIRECT_RTC }
+                for (i in 0 until 8) rA3.sendBinaryTo(idB, ByteArray(10) { i.toByte() })
+                val got = mutableListOf<Int>()
+                while (got.size < 8) {
+                    val ev = waitEvent(rB3, sB3) { it is RoomEvent.Binary } as RoomEvent.Binary
+                    got.add(ev.data[0].toInt() and 0xff)
+                }
+                assertEquals((0 until 8).toList(), got)
+                rA3.close(); rB3.close(); sec3.close()
+            } finally {
+                fwdRunning.set(false)
+                runCatching { fwdServer.close() }
                 cfg.close()
             }
         }

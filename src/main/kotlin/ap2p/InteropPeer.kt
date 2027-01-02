@@ -177,6 +177,7 @@ private class TcpDcAdapter(
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         synchronized(this) {
+            runCatching { sock?.shutdownOutput() }
             runCatching { sock?.close() }
             runCatching { server?.close() }
             sock = null
@@ -368,6 +369,12 @@ private suspend fun runPeer(args: Array<String>) {
             addProperty("dc_binary_frames", stats.binaryFrames.get())
         }
         outFile.writeText(ap2pGson.toJson(report))
+        kotlinx.coroutines.withTimeoutOrNull(500) {
+            while (true) {
+                val ev = room.events.receiveCatching().getOrNull() ?: break
+                if (ev is RoomEvent.PeerLeft || ev is RoomEvent.WsClosed) break
+            }
+        }
         room.close()
     }
 }
