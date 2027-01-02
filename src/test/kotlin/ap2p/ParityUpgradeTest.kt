@@ -515,4 +515,91 @@ class ParityUpgradeTest {
             sec.close(); cfg.close(); http.stop(0)
         }
     }
+
+    @Test
+    fun directTrustWithdrawAndRegrantEmitsTransportEventsBothRoles(): Unit = runBlocking {
+        val offerSdp = "v=0\r\no=- 1 1 IN IP4 198.51.100.1\r\ns=-\r\nt=0 0\r\na=ice-ufrag:aaaa\r\na=ice-pwd:aaaaaaaaaaaaaaaaaaaaaa\r\na=fingerprint:sha-256 00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F\r\na=setup:actpass\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 198.51.100.1\r\na=candidate:1 1 udp 2122260223 198.51.100.1 54321 typ host\r\n"
+        val ansSdp = "v=0\r\no=- 2 1 IN IP4 198.51.100.2\r\ns=-\r\nt=0 0\r\na=ice-ufrag:bbbb\r\na=ice-pwd:bbbbbbbbbbbbbbbbbbbbbb\r\na=fingerprint:sha-256 20:21:22:23:24:25:26:27:28:29:2A:2B:2C:2D:2E:2F:30:31:32:33:34:35:36:37:38:39:3A:3B:3C:3D:3E:3F\r\na=setup:active\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 198.51.100.2\r\na=candidate:1 1 udp 2122260223 198.51.100.2 54322 typ host\r\n"
+        ParityRelay().use { relay ->
+            val cfg = NamespaceConfig("parity-kt-retrust")
+            try {
+                for (xIsOfferer in listOf(true, false)) {
+                    val sec = RoomSecret.generate()
+                    val idX = if (xIsOfferer) "0000000000000000000000000000001a" else "0000000000000000000000000000002b"
+                    val idY = if (xIsOfferer) "0000000000000000000000000000002b" else "0000000000000000000000000000001a"
+                    val hub = java.util.concurrent.ConcurrentHashMap<String, Triple<java.util.concurrent.atomic.AtomicBoolean, RtcCallbacks, java.util.concurrent.atomic.AtomicReference<Any?>>>()
+                    val mk: (String) -> RtcFactory = { owner ->
+                        { remote, _, _, _, cb ->
+                            val closedFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+                            val pairedRef = java.util.concurrent.atomic.AtomicReference<Any?>(null)
+                            val entry = Triple(closedFlag, cb, pairedRef)
+                            hub["$owner->$remote"] = entry
+                            object : RtcPeerAdapter {
+                                override fun createOffer() { if (!closedFlag.get()) cb.onLocalOffer(offerSdp) }
+                                override fun createAnswer(remoteSdp: String) {
+                                    if (closedFlag.get()) return
+                                    val peer = hub["$remote->$owner"]
+                                    if (peer != null && !peer.first.get()) {
+                                        pairedRef.set(peer)
+                                        peer.third.set(entry)
+                                    }
+                                    cb.onLocalAnswer(ansSdp)
+                                    Thread {
+                                        Thread.sleep(20)
+                                        if (!closedFlag.get()) {
+                                            cb.onDcOpen()
+                                            if (peer != null && hub["$remote->$owner"] === peer && !peer.first.get()) {
+                                                peer.second.onDcOpen()
+                                            }
+                                        }
+                                    }.start()
+                                }
+                                override fun setRemoteAnswer(remoteSdp: String) {}
+                                override fun addIceCandidate(candidate: IceCandidatePayload?) {}
+                                override fun sendText(text: String) {}
+                                override fun sendBinary(data: ByteArray) {}
+                                @Suppress("UNCHECKED_CAST")
+                                override fun close() {
+                                    if (!closedFlag.compareAndSet(false, true)) return
+                                    hub.remove("$owner->$remote", entry)
+                                    val peer = pairedRef.getAndSet(null) as? Triple<java.util.concurrent.atomic.AtomicBoolean, RtcCallbacks, java.util.concurrent.atomic.AtomicReference<Any?>>
+                                    if (peer != null && !peer.first.get()) {
+                                        Thread {
+                                            Thread.sleep(5)
+                                            if (hub["$remote->$owner"] === peer && !peer.first.get()) {
+                                                peer.second.onDcClosed()
+                                            }
+                                        }.start()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    val rX = Room.connect(RoomOptions(wsUrl = relay.url, config = cfg, secret = sec, peerId = idX, ipPrivacy = IpPrivacyMode.TRUSTED_DIRECT, hasTurnServers = false, rtcFactory = mk(idX), allowsDirect = { _, _ -> true }))
+                    val rY = Room.connect(RoomOptions(wsUrl = relay.url, config = cfg, secret = sec, peerId = idY, ipPrivacy = IpPrivacyMode.TRUSTED_DIRECT, hasTurnServers = false, rtcFactory = mk(idY), allowsDirect = { _, _ -> true }))
+                    try {
+                        val sX = mutableListOf<RoomEvent>()
+                        val sY = mutableListOf<RoomEvent>()
+                        waitEvent(rX, sX) { it is RoomEvent.PeerTransportChanged && it.peerId == idY && it.transport == PeerTransport.SIGNALING }
+                        waitEvent(rX, sX) { it is RoomEvent.PeerTransportChanged && it.peerId == idY && it.transport == PeerTransport.DIRECT_RTC }
+                        waitEvent(rY, sY) { it is RoomEvent.PeerTransportChanged && it.peerId == idX && it.transport == PeerTransport.SIGNALING }
+                        waitEvent(rY, sY) { it is RoomEvent.PeerTransportChanged && it.peerId == idX && it.transport == PeerTransport.DIRECT_RTC }
+
+                        rX.setPeerDirectTrust(idY, false)
+                        waitEvent(rX, sX) { it is RoomEvent.PeerTransportChanged && it.peerId == idY && it.transport == PeerTransport.SIGNALING }
+                        waitEvent(rY, sY) { it is RoomEvent.PeerTransportChanged && it.peerId == idX && it.transport == PeerTransport.SIGNALING }
+
+                        delay(700)
+                        rX.setPeerDirectTrust(idY, true)
+                        waitEvent(rX, sX) { it is RoomEvent.PeerTransportChanged && it.peerId == idY && it.transport == PeerTransport.DIRECT_RTC }
+                        waitEvent(rY, sY) { it is RoomEvent.PeerTransportChanged && it.peerId == idX && it.transport == PeerTransport.DIRECT_RTC }
+                    } finally {
+                        rX.close(); rY.close(); sec.close()
+                    }
+                }
+            } finally {
+                cfg.close()
+            }
+        }
+    }
 }

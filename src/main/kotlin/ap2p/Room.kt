@@ -1234,6 +1234,7 @@ class Room private constructor(
                     peerPcGens[remote] = (peerPcGens[remote] ?: 0L) + 1L
                     val a = peers.remove(remote)
                     if (a != null) deferred.add { a.close() }
+                    refreshPeerTransport(remote)
                 }
                 "emit_peer_verified" -> {
                     val remote = c.get("peer_id").asString
