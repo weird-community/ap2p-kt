@@ -433,8 +433,379 @@ class Room private constructor(
     private val socketInstallLock = Any()
     private val endpointRosters = mutableMapOf<Int, MutableList<String>>()
     private val openSockets = ConcurrentHashMap<Int, WebSocket>()
+    private val pacedSockets = ConcurrentHashMap<Int, PacedWs>()
     private val socketOpenedAtNs = ConcurrentHashMap<Int, Long>()
-    private val pingDeadlinesNs = ConcurrentHashMap<Int, Long>()
+    private val pingDeadlinesNs = ConcurrentHashMap<Int, PingProbeState>()
+
+    private data class PingProgress(val pongMode: Boolean, val value: Long)
+
+    private data class PingProbeState(
+        val armedAtNs: Long,
+        var deadlineNs: Long,
+        val windowMs: Long,
+        var baseline: PingProgress,
+    )
+
+    private class PacedWs(
+        val raw: WebSocket,
+        private val scope: CoroutineScope,
+    ) {
+        private val lock = Any()
+        private var closed = false
+        private var pendingClose = false
+        private var closeCode = 1000
+        private var closeReason = "bye"
+        private var pongSupported = false
+        private var pongGraceChecked = false
+        private var wakePingWritten = false
+        private var rlWaiting = false
+        private var rlProbeSent = false
+        private var rlJob: Job? = null
+        private var flushing = false
+        private var flushDirty = false
+        private var graceJob: Job? = null
+        private var totalEnqueuedData = 0L
+        private var totalDataWritten = 0L
+        private var ackedDataBytes = 0L
+        private var lastPingTarget = 0L
+        private var queuedDataBytes = 0L
+        private val pendingPings = ArrayDeque<Pair<Long, Boolean>>()
+        private val prioQ = ArrayDeque<Triple<String, Boolean, Boolean>>()
+        private val dataQ = ArrayDeque<Pair<String, Long>>()
+        private var drainJob: Job? = null
+        private val paceStride = 32_768L
+        private val windowMax = 65_536L
+
+        private fun utf8Len(s: String): Long {
+            for (i in s.indices) {
+                if (s[i].code >= 0x80) return s.toByteArray(Charsets.UTF_8).size.toLong()
+            }
+            return s.length.toLong()
+        }
+
+        private fun pushPendingPingLocked(target: Long, isWake: Boolean) {
+            if (pendingPings.size >= 128) pendingPings.removeFirst()
+            pendingPings.addLast(target to isWake)
+            lastPingTarget = target
+        }
+
+        private fun windowOpenLocked(): Boolean {
+            if (rlWaiting) return false
+            if (raw.queueSize() >= windowMax) return false
+            if (pongSupported && totalDataWritten - ackedDataBytes >= windowMax) return false
+            return true
+        }
+
+        private fun scheduleRlProbeLocked(delayMs: Long) {
+            if (closed || !rlWaiting || rlJob?.isActive == true) return
+            rlJob = scope.launch {
+                delay(delayMs)
+                val shouldSend: Boolean
+                synchronized(lock) {
+                    rlJob = null
+                    shouldSend = !closed && rlWaiting
+                    if (shouldSend) {
+                        rlProbeSent = true
+                        prioQ.addLast(Triple("""{"t":"ping"}""", true, false))
+                    }
+                }
+                if (shouldSend) {
+                    flushStep()
+                    synchronized(lock) {
+                        if (!closed && rlWaiting) scheduleRlProbeLocked(500L)
+                    }
+                }
+            }
+        }
+
+        private fun scheduleDrainLocked() {
+            if (closed || drainJob?.isActive == true) return
+            drainJob = scope.launch {
+                while (true) {
+                    delay(10L)
+                    if (!flushStep()) break
+                }
+            }
+        }
+
+        private fun flushStep(): Boolean {
+            synchronized(lock) {
+                if (flushing) {
+                    flushDirty = true
+                    return true
+                }
+                flushing = true
+                flushDirty = false
+            }
+            var clearedFlushing = false
+            try {
+                while (true) {
+                    val prio: Triple<String, Boolean, Boolean>?
+                    val data: Pair<String, Long>?
+                    val doClose: Pair<Int, String>?
+                    synchronized(lock) {
+                        flushDirty = false
+                        if (closed) {
+                            drainJob = null
+                            flushing = false
+                            clearedFlushing = true
+                            return false
+                        }
+                        if (prioQ.isNotEmpty()) {
+                            prio = prioQ.removeFirst()
+                            if (prio.second) {
+                                if (rlWaiting) {
+                                    rlProbeSent = true
+                                    if (prio.third) wakePingWritten = true
+                                } else {
+                                    pushPendingPingLocked(totalDataWritten, prio.third)
+                                    if (prio.third) wakePingWritten = true
+                                }
+                            }
+                            data = null
+                            doClose = null
+                        } else if (pendingClose && (dataQ.isEmpty() || !windowOpenLocked())) {
+                            dataQ.clear()
+                            queuedDataBytes = 0L
+                            closed = true
+                            rlWaiting = false
+                            rlProbeSent = false
+                            rlJob?.cancel(); rlJob = null
+                            drainJob = null
+                            prio = null
+                            data = null
+                            doClose = closeCode to closeReason
+                        } else if (dataQ.isNotEmpty()) {
+                            if (rlWaiting) {
+                                drainJob = null
+                                flushing = false
+                                clearedFlushing = true
+                                return false
+                            }
+                            if (!pongSupported && !pongGraceChecked && totalDataWritten - ackedDataBytes >= windowMax) {
+                                if (graceJob == null) {
+                                    graceJob = scope.launch {
+                                        delay(40L)
+                                        synchronized(lock) {
+                                            graceJob = null
+                                            pongGraceChecked = true
+                                        }
+                                        flushStep()
+                                    }
+                                }
+                                drainJob = null
+                                flushing = false
+                                clearedFlushing = true
+                                return false
+                            }
+                            if (!windowOpenLocked()) {
+                                if (raw.queueSize() >= windowMax) {
+                                    flushing = false
+                                    clearedFlushing = true
+                                    return true
+                                }
+                                drainJob = null
+                                flushing = false
+                                clearedFlushing = true
+                                return false
+                            }
+                            prio = null
+                            data = dataQ.removeFirst()
+                            queuedDataBytes = (queuedDataBytes - data.second).coerceAtLeast(0L)
+                            doClose = null
+                        } else if (pendingClose) {
+                            closed = true
+                            rlWaiting = false
+                            rlProbeSent = false
+                            rlJob?.cancel(); rlJob = null
+                            drainJob = null
+                            prio = null
+                            data = null
+                            doClose = closeCode to closeReason
+                        } else {
+                            drainJob = null
+                            flushing = false
+                            clearedFlushing = true
+                            return false
+                        }
+                    }
+                    if (prio != null) {
+                        if (!raw.send(prio.first)) {
+                            synchronized(lock) { closed = true; drainJob = null; flushing = false }
+                            clearedFlushing = true
+                            return false
+                        }
+                    } else if (data != null) {
+                        if (!raw.send(data.first)) {
+                            synchronized(lock) { closed = true; drainJob = null; flushing = false }
+                            clearedFlushing = true
+                            return false
+                        }
+                        var sendPacePing = false
+                        synchronized(lock) {
+                            totalDataWritten += data.second
+                            if ((pongSupported || !pongGraceChecked) && totalDataWritten - lastPingTarget >= paceStride) {
+                                pushPendingPingLocked(totalDataWritten, false)
+                                sendPacePing = true
+                            }
+                        }
+                        if (sendPacePing && !raw.send("""{"t":"ping"}""")) {
+                            synchronized(lock) { closed = true; drainJob = null; flushing = false }
+                            clearedFlushing = true
+                            return false
+                        }
+                    } else if (doClose != null) {
+                        runCatching { raw.close(doClose.first, doClose.second) }
+                        synchronized(lock) { flushing = false }
+                        clearedFlushing = true
+                        return false
+                    }
+                    synchronized(lock) {
+                        if (!flushDirty && prioQ.isEmpty() && (dataQ.isEmpty() || !windowOpenLocked()) && !pendingClose) {
+                            if (dataQ.isNotEmpty() && raw.queueSize() >= windowMax) {
+                                flushing = false
+                                clearedFlushing = true
+                                return true
+                            }
+                            drainJob = null
+                            flushing = false
+                            clearedFlushing = true
+                            return false
+                        }
+                    }
+                }
+            } finally {
+                if (!clearedFlushing) {
+                    synchronized(lock) { flushing = false }
+                }
+            }
+        }
+
+        fun sendData(text: String): Boolean {
+            val bytes = utf8Len(text)
+            synchronized(lock) {
+                if (closed || pendingClose) return false
+                totalEnqueuedData += bytes
+                if (queuedDataBytes + bytes > 8L * 1024L * 1024L) {
+                    closed = true
+                    return false
+                }
+                dataQ.addLast(text to bytes)
+                queuedDataBytes += bytes
+            }
+            flushStep()
+            synchronized(lock) {
+                if (closed) return false
+                if (dataQ.isNotEmpty() && raw.queueSize() >= windowMax) scheduleDrainLocked()
+            }
+            return true
+        }
+
+        fun sendPriority(text: String, isWakePing: Boolean = false): Boolean {
+            val isPing = text == """{"t":"ping"}"""
+            synchronized(lock) {
+                if (closed || pendingClose) return false
+                if (prioQ.size >= 64) return true
+                prioQ.addLast(Triple(text, isPing, isWakePing))
+            }
+            flushStep()
+            synchronized(lock) {
+                if (!closed && prioQ.isNotEmpty()) scheduleDrainLocked()
+                return !closed
+            }
+        }
+
+        fun onPong(): Boolean {
+            val satisfiedWake: Boolean
+            val shouldFlush: Boolean
+            synchronized(lock) {
+                val wasPong = pongSupported
+                pongSupported = true
+                graceJob?.cancel()
+                graceJob = null
+                if (!wasPong && pongGraceChecked) {
+                    pendingPings.clear()
+                    ackedDataBytes = totalDataWritten
+                    lastPingTarget = totalDataWritten
+                }
+                if (rlWaiting) {
+                    satisfiedWake = wakePingWritten || rlProbeSent
+                    wakePingWritten = false
+                    if (rlProbeSent) {
+                        rlWaiting = false
+                        rlProbeSent = false
+                        rlJob?.cancel()
+                        rlJob = null
+                        pendingPings.clear()
+                        ackedDataBytes = totalDataWritten
+                        lastPingTarget = totalDataWritten
+                        shouldFlush = true
+                    } else {
+                        shouldFlush = false
+                    }
+                } else {
+                    val entry = pendingPings.removeFirstOrNull()
+                    if (entry != null) {
+                        if (entry.first > ackedDataBytes) ackedDataBytes = entry.first
+                        satisfiedWake = entry.second || wakePingWritten
+                    } else {
+                        ackedDataBytes = totalDataWritten
+                        satisfiedWake = true
+                    }
+                    wakePingWritten = false
+                    shouldFlush = true
+                }
+            }
+            if (shouldFlush) flushStep()
+            return satisfiedWake
+        }
+
+        fun onRateLimited() {
+            synchronized(lock) {
+                pongSupported = true
+                graceJob?.cancel()
+                graceJob = null
+                pendingPings.clear()
+                ackedDataBytes = totalDataWritten
+                lastPingTarget = totalDataWritten
+                if (!rlWaiting) {
+                    rlWaiting = true
+                    rlProbeSent = false
+                    scheduleRlProbeLocked(250L)
+                }
+            }
+        }
+
+        fun progressSnapshot(): PingProgress {
+            synchronized(lock) {
+                return if (pongSupported) {
+                    PingProgress(true, ackedDataBytes)
+                } else {
+                    PingProgress(false, (totalEnqueuedData - (queuedDataBytes + raw.queueSize())).coerceAtLeast(0L))
+                }
+            }
+        }
+
+        fun cancelImmediate() {
+            synchronized(lock) {
+                closed = true
+                pendingClose = false
+                prioQ.clear()
+                dataQ.clear()
+                pendingPings.clear()
+                queuedDataBytes = 0L
+                rlWaiting = false
+                rlProbeSent = false
+                rlJob?.cancel()
+                rlJob = null
+                drainJob?.cancel()
+                drainJob = null
+                graceJob?.cancel()
+                graceJob = null
+            }
+            runCatching { raw.cancel() }
+        }
+    }
     private val wakeProbeActive = ConcurrentHashMap.newKeySet<Int>()
     private val probeJobs = ConcurrentHashMap<Int, Job>()
     private val connectingEps = ConcurrentHashMap.newKeySet<Int>()
@@ -608,8 +979,11 @@ class Room private constructor(
                                 } else if (!webSocket.send(ap2pGson.toJson(join))) {
                                     joinFailed = true
                                 } else {
+                                    val pw = PacedWs(webSocket, room.scope)
                                     room.openSockets[idx] = webSocket
+                                    room.pacedSockets[idx] = pw
                                     room.socketOpenedAtNs[idx] = System.nanoTime()
+                                    pw.sendPriority("""{"t":"ping"}""", isWakePing = false)
                                 }
                             }
                             if (duplicate) {
@@ -858,8 +1232,11 @@ class Room private constructor(
                     } else if (!webSocket.send(ap2pGson.toJson(join))) {
                         joinFailed = true
                     } else {
+                        val pw = PacedWs(webSocket, scope)
                         openSockets[idx] = webSocket
+                        pacedSockets[idx] = pw
                         socketOpenedAtNs[idx] = System.nanoTime()
+                        pw.sendPriority("""{"t":"ping"}""", isWakePing = false)
                     }
                 }
                 if (connectGens[idx] == gen) {
@@ -940,14 +1317,38 @@ class Room private constructor(
         val newDeadline = nowNs + timeoutMs * 1_000_000L
         if (isWakeProbe) wakeProbeActive.add(idx)
         val existing = pingDeadlinesNs[idx]
-        if (existing != null && existing <= newDeadline) return
-        pingDeadlinesNs[idx] = newDeadline
+        if (existing != null && existing.deadlineNs <= newDeadline) return
+        val armedAt = existing?.armedAtNs ?: nowNs
+        val baseline = existing?.baseline ?: (pacedSockets[idx]?.progressSnapshot() ?: PingProgress(false, 0L))
+        pingDeadlinesNs[idx] = PingProbeState(armedAt, newDeadline, timeoutMs, baseline)
         probeJobs.remove(idx)?.cancel()
+        scheduleProbeTimeout(idx, ws, timeoutMs)
+    }
+
+    private fun scheduleProbeTimeout(idx: Int, ws: WebSocket, waitMs: Long) {
         lateinit var job: Job
         job = scope.launch {
-            delay(timeoutMs)
+            delay(waitMs)
             if (!probeJobs.remove(idx, job)) return@launch
-            if (closed.get() || openSockets[idx] !== ws || !pingDeadlinesNs.containsKey(idx)) return@launch
+            val st = pingDeadlinesNs[idx]
+            if (closed.get() || openSockets[idx] !== ws || st == null) return@launch
+            val nowNs = System.nanoTime()
+            val maxExtNs = 30_000_000_000L
+            val elapsedNs = (nowNs - st.armedAtNs).coerceAtLeast(0L)
+            val cur = pacedSockets[idx]?.progressSnapshot() ?: PingProgress(false, 0L)
+            val progressed = if (cur.pongMode != st.baseline.pongMode) {
+                elapsedNs < maxExtNs
+            } else {
+                cur.value > st.baseline.value
+            }
+            if (progressed && elapsedNs < maxExtNs) {
+                val remainMs = ((maxExtNs - elapsedNs) / 1_000_000L).coerceAtLeast(1L)
+                val nextWait = minOf(st.windowMs, remainMs)
+                st.baseline = cur
+                st.deadlineNs = nowNs + nextWait * 1_000_000L
+                scheduleProbeTimeout(idx, ws, nextWait)
+                return@launch
+            }
             val wasWake = wakeProbeActive.contains(idx)
             clearPingState(idx)
             handleEndpointClosed(idx, ws, immediateReconnect = wasWake)
@@ -964,6 +1365,7 @@ class Room private constructor(
             clearPingState(idx)
             socketOpenedAtNs.remove(idx)
             openSockets.remove(idx)?.let { runCatching { it.cancel() } }
+            pacedSockets.remove(idx)?.cancelImmediate()
             synchronized(rosterLock) {
                 if (endpointRosters.remove(idx) != null) hadFatalRoster = true
             }
@@ -976,7 +1378,9 @@ class Room private constructor(
             if (opened != null && nowNs - opened >= 10_000_000_000L) {
                 reconnectAttempts[idx] = 0
             }
-            if (!ws.send("""{"t":"ping"}""")) {
+            val ok = pacedSockets[idx]?.takeIf { it.raw === ws }?.sendPriority("""{"t":"ping"}""", isWakePing = true)
+                ?: ws.send("""{"t":"ping"}""")
+            if (!ok) {
                 dead.add(idx to ws)
             } else {
                 armPingDeadline(idx, ws, isWakeProbe = true)
@@ -1019,9 +1423,11 @@ class Room private constructor(
         if (closed.get()) return
         if (wsRef != null) {
             if (!openSockets.remove(idx, wsRef)) return
+            pacedSockets.remove(idx)?.cancelImmediate()
             runCatching { wsRef.cancel() }
         } else {
             openSockets.remove(idx)?.let { runCatching { it.cancel() } }
+            pacedSockets.remove(idx)?.cancelImmediate()
         }
         clearPingState(idx)
         socketOpenedAtNs.remove(idx)
@@ -1097,7 +1503,9 @@ class Room private constructor(
                         if (opened != null && nowNs - opened >= 10_000_000_000L) {
                             reconnectAttempts[idx] = 0
                         }
-                        if (!ws.send("""{"t":"ping"}""")) {
+                        val ok = pacedSockets[idx]?.takeIf { it.raw === ws }?.sendPriority("""{"t":"ping"}""", isWakePing = false)
+                            ?: ws.send("""{"t":"ping"}""")
+                        if (!ok) {
                             dead.add(idx to ws)
                         } else {
                             armPingDeadline(idx, ws, isWakeProbe = false)
@@ -1117,14 +1525,21 @@ class Room private constructor(
             ?: msg.get("type")?.takeIf { !it.isJsonNull }?.asString
         val errCode = msg.get("code")?.takeIf { !it.isJsonNull }?.asString
         val isRateLimitedErr = kind == "error" && (errCode == "rate-limited" || errCode == "app-rate-limited")
-        if (!wakeProbeActive.contains(idx) || kind == "pong" || isRateLimitedErr) {
+        if (kind == "pong") {
+            val sat = pacedSockets[idx]?.takeIf { wsRef == null || it.raw === wsRef }?.onPong() ?: true
+            if (sat || !wakeProbeActive.contains(idx)) {
+                clearPingState(idx)
+            }
+            reconnectAttempts[idx] = 0
+            return
+        }
+        if (isRateLimitedErr) {
+            pacedSockets[idx]?.takeIf { wsRef == null || it.raw === wsRef }?.onRateLimited()
+            clearPingState(idx)
+        } else if (!wakeProbeActive.contains(idx)) {
             clearPingState(idx)
         }
         when (kind) {
-            "pong" -> {
-                reconnectAttempts[idx] = 0
-                return
-            }
             "error" -> {
                 val code = msg.get("code")?.takeIf { !it.isJsonNull }?.asString ?: "unknown"
                 val emsg = msg.get("message")?.takeIf { !it.isJsonNull }?.asString
@@ -1270,7 +1685,9 @@ class Room private constructor(
                     val sockets = openSockets.entries.map { it.key to it.value }
                     val dead = mutableListOf<Pair<Int, WebSocket>>()
                     for ((idx, ws) in sockets) {
-                        if (!ws.send(frameStr)) {
+                        val ok = pacedSockets[idx]?.takeIf { it.raw === ws }?.sendData(frameStr)
+                            ?: ws.send(frameStr)
+                        if (!ok) {
                             dead.add(idx to ws)
                         }
                     }
@@ -1732,6 +2149,7 @@ class Room private constructor(
             peerPcGens.clear()
             openSockets.values.forEach { ws -> runCatching { ws.send("""{"t":"leave"}""") } }
         } finally {
+            pacedSockets.clear()
             openSockets.values.forEach { ws -> runCatching { ws.close(1000, "bye") } }
             openSockets.clear()
             okHttpClients.values.forEach { c ->

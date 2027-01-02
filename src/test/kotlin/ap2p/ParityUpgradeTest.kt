@@ -5,6 +5,7 @@ import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -759,6 +760,140 @@ class ParityUpgradeTest {
             } finally {
                 fwdRunning.set(false)
                 runCatching { fwdServer.close() }
+                cfg.close()
+            }
+        }
+    }
+
+    @Test
+    fun zombieRelayReconnectAndSlowActiveWake(): Unit = runBlocking {
+        ParityRelay().use { relay ->
+            val targetPort = relay.url.substringAfterLast(':').substringBefore('/').toInt()
+            fun startFwd(): Triple<String, Triple<java.util.concurrent.atomic.AtomicBoolean, java.util.concurrent.atomic.AtomicInteger, () -> Unit>, java.net.ServerSocket> {
+                val srv = java.net.ServerSocket(0, 16, java.net.InetAddress.getByName("127.0.0.1"))
+                val running = java.util.concurrent.atomic.AtomicBoolean(true)
+                val bhFirst = java.util.concurrent.atomic.AtomicBoolean(false)
+                val throttleBps = java.util.concurrent.atomic.AtomicInteger(0)
+                val conns = java.util.concurrent.CopyOnWriteArrayList<java.net.Socket>()
+                val connId = java.util.concurrent.atomic.AtomicInteger(0)
+                Thread {
+                    while (running.get()) {
+                        val client = try { srv.accept() } catch (_: Exception) { break }
+                        val cid = connId.incrementAndGet()
+                        Thread {
+                            val up = try { java.net.Socket("127.0.0.1", targetPort) } catch (_: Exception) {
+                                runCatching { client.close() }; return@Thread
+                            }
+                            conns.add(client); conns.add(up)
+                            fun pump(src: java.net.Socket, dst: java.net.Socket, throttle: Boolean) {
+                                val buf = ByteArray(4096)
+                                try {
+                                    val inp = src.getInputStream()
+                                    val out = dst.getOutputStream()
+                                    while (running.get()) {
+                                        val n = inp.read(buf)
+                                        if (n <= 0) break
+                                        if (cid == 1 && bhFirst.get()) continue
+                                        val bps = if (throttle) throttleBps.get() else 0
+                                        var off = 0
+                                        while (off < n) {
+                                            val step = if (bps > 0) minOf(2048, n - off) else (n - off)
+                                            out.write(buf, off, step)
+                                            out.flush()
+                                            off += step
+                                            if (bps > 0) {
+                                                val ms = maxOf(1L, (step.toLong() * 1000L) / bps.toLong())
+                                                Thread.sleep(ms)
+                                            }
+                                        }
+                                    }
+                                } catch (_: Exception) {}
+                            }
+                            Thread { pump(client, up, true) }.apply { isDaemon = true; start() }
+                            Thread { pump(up, client, false) }.apply { isDaemon = true; start() }
+                        }.apply { isDaemon = true; start() }
+                    }
+                }.apply { isDaemon = true; start() }
+                val closeFn = {
+                    running.set(false)
+                    runCatching { srv.close() }
+                    conns.forEach { runCatching { it.close() } }
+                    Unit
+                }
+                return Triple("ws://127.0.0.1:${srv.localPort}/ws", Triple(bhFirst, throttleBps, closeFn), srv)
+            }
+
+            val cfg = NamespaceConfig("parity-kt-v015")
+            val (zUrl, zCtrl, _) = startFwd()
+            val (sUrl, sCtrl, _) = startFwd()
+            try {
+                // A) Zombie-relay silent loss: conn #1 blackholed WITHOUT closing either TCP half.
+                val secA = RoomSecret.generate()
+                val fixedA = "000000000000000000000000000000aa"
+                val idA = HybridIdentity.fromSeed(ByteArray(32) { 0x31 }, cfg)
+                val idB = HybridIdentity.fromSeed(ByteArray(32) { 0x42 }, cfg)
+                val rA = Room.connect(RoomOptions(
+                    wsUrl = zUrl, config = cfg, secret = secA, peerId = fixedA, identity = idA,
+                    ipPrivacy = IpPrivacyMode.WS_ONLY, pingTimeoutMs = 10_000L, wakeProbeTimeoutMs = 400L,
+                ))
+                val rB = Room.connect(RoomOptions(
+                    wsUrl = relay.url, config = cfg, secret = secA, identity = idB, ipPrivacy = IpPrivacyMode.WS_ONLY,
+                ))
+                val sA = mutableListOf<RoomEvent>(); val sB = mutableListOf<RoomEvent>()
+                waitEvent(rA, sA) { it is RoomEvent.PeerVerified && it.peerId == rB.peerId }
+                waitEvent(rB, sB) { it is RoomEvent.PeerVerified && it.peerId == fixedA }
+                sA.clear(); sB.clear()
+                zCtrl.first.set(true)
+                rA.wake()
+                waitEvent(rB, sB, timeoutMs = 5000L) { it is RoomEvent.PeerLeft && it.peerId == fixedA }
+                waitEvent(rB, sB, timeoutMs = 5000L) { it is RoomEvent.PeerVerified && it.peerId == fixedA }
+                waitEvent(rA, sA, timeoutMs = 5000L) { it is RoomEvent.PeerVerified && it.peerId == rB.peerId }
+                rA.sendJsonTo(rB.peerId, mapOf("dir" to "a->b"))
+                rB.sendJsonTo(fixedA, mapOf("dir" to "b->a"))
+                waitEvent(rB, sB) { it is RoomEvent.Message && it.payload.toString().contains("a->b") }
+                waitEvent(rA, sA) { it is RoomEvent.Message && it.payload.toString().contains("b->a") }
+                rA.close(); rB.close(); secA.close()
+
+                // B) Slow active link (~125 KB/s): queueing 20 x 30 KB binary frames + wake() must NOT drop.
+                val secB = RoomSecret.generate()
+                val srA = Room.connect(RoomOptions(
+                    wsUrl = sUrl, config = cfg, secret = secB,
+                    ipPrivacy = IpPrivacyMode.WS_ONLY, pingTimeoutMs = 10_000L, wakeProbeTimeoutMs = 1200L,
+                ))
+                val srB = Room.connect(RoomOptions(
+                    wsUrl = relay.url, config = cfg, secret = secB, ipPrivacy = IpPrivacyMode.WS_ONLY,
+                ))
+                val ssA = mutableListOf<RoomEvent>(); val ssB = mutableListOf<RoomEvent>()
+                waitEvent(srA, ssA) { it is RoomEvent.PeerVerified && it.peerId == srB.peerId }
+                waitEvent(srB, ssB) { it is RoomEvent.PeerVerified && it.peerId == srA.peerId }
+                sCtrl.second.set(125_000)
+                val dropped = java.util.concurrent.atomic.AtomicBoolean(false)
+                val watcher = launch {
+                    for (ev in srA.events) {
+                        if (ev is RoomEvent.ConnectionStatusChanged && ev.status.state == "reconnecting") {
+                            dropped.set(true)
+                        }
+                    }
+                }
+                for (i in 0 until 20) {
+                    srA.sendBinaryTo(srB.peerId, ByteArray(30_000) { i.toByte() })
+                }
+                delay(350)
+                srA.wake()
+                val seen = mutableSetOf<Int>()
+                val dl = System.nanoTime() + 20_000_000_000L
+                while (seen.size < 20 && System.nanoTime() < dl) {
+                    val ev = withTimeoutOrNull(2000L) { srB.events.receive() } ?: continue
+                    if (ev is RoomEvent.Binary && ev.data.size == 30_000) {
+                        seen.add(ev.data[0].toInt() and 0xff)
+                    }
+                }
+                watcher.cancel()
+                assertFalse(dropped.get(), "wake() must NOT drop an active slow socket")
+                assertEquals(20, seen.size, "all 20/20 30KB binary messages must arrive")
+                srA.close(); srB.close(); secB.close()
+            } finally {
+                zCtrl.third(); sCtrl.third()
                 cfg.close()
             }
         }
